@@ -944,11 +944,26 @@ const CACHE_TTL_MS = 180_000;
 
 export async function fetchLiveOrCachedTenders(forceRefresh = false): Promise<LiveTendersResponse> {
   const nowEpoch = Date.now();
+  if (!cachedResponse) {
+    cachedResponse = {
+      syncMode: 'cached', syncLabel: 'Checking live portals', lastSyncedAt: new Date().toISOString(),
+      portals: OFFICIAL_PORTALS.map((portal) => ({ portal: portal.name, jurisdiction: portal.jurisdiction, domain: portal.domain, status: 'fallback', fetchedCount: 0, note: 'Checking portal availability', checkedAt: new Date().toISOString() })),
+      groundingSources: [], tenders: [],
+    };
+    lastFetchedEpoch = 0;
+  }
   if (cachedResponse) {
     if ((forceRefresh || nowEpoch - lastFetchedEpoch >= CACHE_TTL_MS) && !pendingRefresh) {
-      const refresh = refreshTenders(nowEpoch);
+      const refresh = Promise.race([
+        refreshTenders(nowEpoch),
+        new Promise<LiveTendersResponse>((_, reject) => setTimeout(() => reject(new Error('Portal sync exceeded its time limit')), 65000)),
+      ]);
       pendingRefresh = refresh;
-      void refresh.catch((error) => console.error('Background tender refresh failed:', error)).finally(() => {
+      void refresh.catch((error) => {
+        console.error('Background tender refresh failed:', error);
+        if (cachedResponse) cachedResponse = { ...cachedResponse, syncLabel: 'Sync timed out — showing previous results', portals: cachedResponse.portals.map((portal) => ({ ...portal, note: `${portal.note} — latest sync timed out` })) };
+        lastFetchedEpoch = Date.now();
+      }).finally(() => {
         if (pendingRefresh === refresh) pendingRefresh = null;
       });
     }
