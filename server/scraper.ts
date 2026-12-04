@@ -724,7 +724,7 @@ async function enrichStateDetails(page: Page, tenders: Tender[], jurisdiction: J
         data.set('hdnPage', 'login.html');
         data.set('hdnProcurementID', id);
         if (state === 'TS') data.set('popUPRequestParameter', 'popUPRequestParameter');
-        const response = await fetch('/ViewTender.html', { method: 'POST', body: new URLSearchParams(data as unknown as Record<string, string>), signal: AbortSignal.timeout(4000) });
+        const response = await fetch('/ViewTender.html', { method: 'POST', body: new URLSearchParams(data as unknown as Record<string, string>), signal: AbortSignal.timeout(2000) });
         return response.ok ? response.text() : '';
       }, { tenderId: tender.tenderNumber, state: jurisdiction });
       if (!html) continue;
@@ -771,12 +771,15 @@ async function fetchStateActiveList(page: Page, portal: PortalDefinition): Promi
     let total = 0;
     let complete = false;
     let error = '';
+    const deadline = Date.now() + 25000;
     for (let start = 0; start < 5000; start += 100) {
       try {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw new Error('Search time limit reached');
         params.set('iDisplayStart', String(start));
         params.set('iDisplayLength', '100');
         params.set('sEcho', String(start / 100 + 1));
-        const pageResponse = await fetch(`/TenderDetailsHomeJson.html?${params}`, { signal: AbortSignal.timeout(15000) });
+        const pageResponse = await fetch(`/TenderDetailsHomeJson.html?${params}`, { signal: AbortSignal.timeout(Math.min(remaining, 10000)) });
         if (!pageResponse.ok) throw new Error(`HTTP ${pageResponse.status}`);
         const text = await pageResponse.text();
         let data: { aaData?: string[][]; iTotalDisplayRecords?: string | number };
@@ -934,6 +937,7 @@ function deduplicateTenders(tenders: Tender[]): Tender[] {
 
 let cachedResponse: LiveTendersResponse | null = null;
 let lastFetchedEpoch = 0;
+let pendingRefresh: Promise<LiveTendersResponse> | null = null;
 const CACHE_TTL_MS = 180_000;
 
 export async function fetchLiveOrCachedTenders(forceRefresh = false): Promise<LiveTendersResponse> {
@@ -942,6 +946,12 @@ export async function fetchLiveOrCachedTenders(forceRefresh = false): Promise<Li
     return cachedResponse;
   }
 
+  if (pendingRefresh) return pendingRefresh;
+  pendingRefresh = refreshTenders(nowEpoch);
+  try { return await pendingRefresh; } finally { pendingRefresh = null; }
+}
+
+async function refreshTenders(nowEpoch: number): Promise<LiveTendersResponse> {
   // Run Tier 1 (Gemini Google Search Grounding) & Tier 2 (Direct NIC Portal Fetch) concurrently
   const [groundedResult, directResults] = await Promise.all([
     fetchGeminiGroundedTenders(),
