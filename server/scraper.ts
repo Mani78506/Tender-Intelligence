@@ -944,8 +944,15 @@ const CACHE_TTL_MS = 180_000;
 
 export async function fetchLiveOrCachedTenders(forceRefresh = false): Promise<LiveTendersResponse> {
   const nowEpoch = Date.now();
-  if (!forceRefresh && cachedResponse && nowEpoch - lastFetchedEpoch < CACHE_TTL_MS) {
-    return cachedResponse;
+  if (cachedResponse) {
+    if ((forceRefresh || nowEpoch - lastFetchedEpoch >= CACHE_TTL_MS) && !pendingRefresh) {
+      const refresh = refreshTenders(nowEpoch);
+      pendingRefresh = refresh;
+      void refresh.catch((error) => console.error('Background tender refresh failed:', error)).finally(() => {
+        if (pendingRefresh === refresh) pendingRefresh = null;
+      });
+    }
+    return { ...cachedResponse, refreshing: pendingRefresh !== null };
   }
 
   if (pendingRefresh) return pendingRefresh;

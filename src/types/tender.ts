@@ -77,6 +77,7 @@ export interface PortalSyncStatus {
 }
 
 export interface LiveTendersResponse {
+  refreshing?: boolean;
   syncMode: SyncMode;
   syncLabel: string;
   lastSyncedAt: string;

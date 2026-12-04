@@ -131,7 +131,7 @@ export default function App() {
 
       try {
         const url = forceRefresh ? '/api/tenders/live?refresh=true' : '/api/tenders/live';
-        const response = await fetch(url);
+        const response = await fetch(url, { signal: AbortSignal.timeout(25000) });
         if (!response.ok) {
           throw new Error(`Sync failed with HTTP ${response.status}`);
         }
@@ -142,14 +142,38 @@ export default function App() {
         setSyncMode(data.syncMode);
         setSyncLabel(data.syncLabel || 'Live Real-Time Sync (Google Grounded)');
         setLastSyncedAt(data.lastSyncedAt);
-        if (forceRefresh) {
+        if (data.refreshing) {
+          if (forceRefresh) pushToast('Refresh started. Showing the previous results while portals respond.', 'info');
+          void (async () => {
+            for (let attempt = 0; attempt < 18; attempt++) {
+              await new Promise((resolve) => window.setTimeout(resolve, 5000));
+              try {
+                const poll = await fetch('/api/tenders/live', { signal: AbortSignal.timeout(10000) });
+                if (!poll.ok) continue;
+                const next = (await poll.json()) as LiveTendersResponse;
+                if (next.refreshing) continue;
+                setTenders(next.tenders);
+                setPortals(next.portals);
+                setGroundingSources(Array.isArray(next.groundingSources) ? next.groundingSources : []);
+                setSyncMode(next.syncMode);
+                setSyncLabel(next.syncLabel);
+                setLastSyncedAt(next.lastSyncedAt);
+                if (forceRefresh) pushToast(`${next.syncLabel}: ${next.tenders.length} tenders available.`);
+                return;
+              } catch { /* Retry while the refresh is in progress. */ }
+            }
+            if (forceRefresh) pushToast('Refresh is taking longer than expected. Existing results remain visible.', 'info');
+          })();
+        } else if (forceRefresh) {
           pushToast(
             `${data.syncLabel}: ${data.tenders.length} tenders synced across TS, AP & Central.`
           );
         }
       } catch (err) {
         setFeedError(
-          err instanceof Error
+          err instanceof Error && err.name === 'TimeoutError'
+            ? 'The tender feed is still loading. Please try again shortly.'
+            : err instanceof Error
             ? err.message
             : 'Unable to fetch government tender feeds right now.'
         );
