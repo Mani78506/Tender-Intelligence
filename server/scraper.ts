@@ -825,7 +825,7 @@ async function scrapeLiveNicPortals(): Promise<Array<{
   page.setDefaultTimeout(15000);
 
   try {
-    const response = await page.goto(portal.url, { waitUntil: 'load', timeout: 15000 });
+    const response = await page.goto(portal.url, { waitUntil: 'domcontentloaded', timeout: 15000 });
 
     if (!response || !response.ok()) {
       return {
@@ -972,7 +972,9 @@ export async function fetchLiveOrCachedTenders(forceRefresh = false): Promise<Li
 
   if (directTenders.length > 0) {
     syncMode = 'live';
-    syncLabel = 'Live Real-Time Sync (Local Indian-IP Scraper)';
+    syncLabel = directResults.some((result) => result.status.status !== 'live')
+      ? 'Live Portal Sync (Partial)'
+      : 'Live Portal Sync';
     finalTenders = mergedLive;
   } else if (isGroundedLive) {
     syncMode = 'live_grounded';
