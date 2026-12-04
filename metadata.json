@@ -1,0 +1,6 @@
+{
+  "name": "PCMR Tender Intelligence",
+  "description": "Real-time Government Tender Intelligence & Pre-Bid Matching platform for PCMR Infrastructure Private Limited across Telangana, Andhra Pradesh, and Central PSUs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
