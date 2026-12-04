@@ -819,8 +819,10 @@ async function scrapeLiveNicPortals(): Promise<Array<{
   liveTenders: Tender[];
 }>> {
   let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+  let watchdog: ReturnType<typeof setTimeout> | undefined;
   try {
-    browser = await chromium.launch({ headless: true });
+    browser = await chromium.launch({ headless: true, timeout: 15000 });
+    watchdog = setTimeout(() => { void browser?.close().catch(() => {}); }, 50000);
     const context = await browser.newContext({ ignoreHTTPSErrors: true, userAgent: CHROME_HEADERS['User-Agent'] });
     return await Promise.all(OFFICIAL_PORTALS.map(async (portal) => {
   const checkedAt = new Date().toISOString();
@@ -917,7 +919,7 @@ async function scrapeLiveNicPortals(): Promise<Array<{
       status: { portal: portal.name, jurisdiction: portal.jurisdiction, domain: portal.domain, status: 'fallback' as const, fetchedCount: 0, checkedAt: new Date().toISOString(), note: `Browser unavailable: ${err instanceof Error ? err.message.split('\n')[0].slice(0, 180) : 'unknown error'}` },
       liveTenders: [],
     }));
-  } finally { await browser?.close(); }
+  } finally { if (watchdog) clearTimeout(watchdog); await browser?.close(); }
 }
 
 function deduplicateTenders(tenders: Tender[]): Tender[] {
