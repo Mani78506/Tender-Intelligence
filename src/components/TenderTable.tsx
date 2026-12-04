@@ -20,7 +20,7 @@ import {
   getJurisdictionMeta,
 } from '../utils/formatters';
 
-export type SortOption = 'MATCH_DESC' | 'CLOSING_ASC' | 'VALUE_DESC' | 'VALUE_ASC';
+export type SortOption = 'NEWEST' | 'MATCH_DESC' | 'CLOSING_ASC' | 'VALUE_DESC' | 'VALUE_ASC';
 
 interface TenderTableProps {
   tenders: Tender[];
@@ -233,6 +233,7 @@ export function TenderTable({
               onChange={(e) => onSortChange(e.target.value as SortOption)}
               className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/15 cursor-pointer"
             >
+              <option value="NEWEST">Newest Bid Start</option>
               <option value="MATCH_DESC">Highest Match Score</option>
               <option value="CLOSING_ASC">Closing Soonest</option>
               <option value="VALUE_DESC">Est. Value: High to Low</option>
@@ -360,7 +361,7 @@ export function TenderTable({
                         <span
                           className={`font-mono font-bold text-xs tabular-nums w-9 ${scoreTextColor}`}
                         >
-                          {tender.matchScore}%
+                          {tender.matchScoreAvailable === false ? 'N/A' : `${tender.matchScore}%`}
                         </span>
                         <div className="w-16 h-1.5 rounded-full bg-slate-100 overflow-hidden shrink-0">
                           <div
@@ -370,7 +371,7 @@ export function TenderTable({
                         </div>
                       </div>
                       <div className="text-[11px] text-slate-400 mt-1">
-                        {tender.matchScore >= 90
+                        {tender.matchScoreAvailable === false ? 'Incomplete details' : tender.matchScore >= 90
                           ? 'Prime Fit'
                           : tender.matchScore >= 80
                             ? 'Recommended'
@@ -395,11 +396,12 @@ export function TenderTable({
                       <div className="font-mono text-[11px] font-medium text-slate-800 break-all">
                         {tender.tenderNumber}
                       </div>
+                      {tender.referenceNumber && <div className="text-[11px] text-slate-500 break-words">Ref: {tender.referenceNumber}</div>}
                       <div
                         className="text-xs font-semibold text-slate-700 mt-0.5 truncate max-w-[195px]"
                         title={tender.authority}
                       >
-                        {tender.authorityShort}
+                        {tender.authority}
                       </div>
                     </td>
 
@@ -415,7 +417,7 @@ export function TenderTable({
                         <span aria-hidden="true">·</span>
                         <span>{tender.category}</span>
                         <span aria-hidden="true">·</span>
-                        <span>{tender.completionPeriodMonths}m duration</span>
+                        <span>{tender.completionPeriodMonths ? `${tender.completionPeriodMonths}m duration` : 'Duration not available'}</span>
                         <span aria-hidden="true">·</span>
                         <a
                           href={
@@ -440,7 +442,7 @@ export function TenderTable({
                         {formatCr(tender.estimatedValueCr)}
                       </div>
                       <div className="font-mono text-[11px] text-slate-400 tabular-nums mt-0.5 whitespace-nowrap">
-                        EMD ₹{(tender.estimatedValueCr * 1.5).toFixed(1)}L
+                        {tender.sourceMode === 'live_html' ? (tender.detailStatus === 'verified' ? 'Detail verified' : 'Homepage listing') : `Estimated EMD ₹${(tender.estimatedValueCr * 1.5).toFixed(1)}L`}
                       </div>
                     </td>
 

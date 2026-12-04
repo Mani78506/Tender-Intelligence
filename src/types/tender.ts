@@ -3,6 +3,7 @@ export type Jurisdiction = 'TS' | 'AP' | 'CENTRAL';
 export type EligibilityStatus =
   | 'DIRECT_ELIGIBLE'
   | 'JV_RECOMMENDED'
+  | 'UNKNOWN'
   | 'OUT_OF_RANGE';
 
 export type TenderCategory =
@@ -35,6 +36,8 @@ export interface GroundingSource {
 export interface Tender {
   id: string;
   tenderNumber: string;
+  referenceNumber?: string;
+  detailStatus?: 'verified' | 'listing_only';
   title: string;
   authority: string;
   authorityShort: string;
@@ -50,9 +53,12 @@ export interface Tender {
   estimatedValueCr: number;
   eligibility: EligibilityStatus;
   matchScore: number;
+  /** False when source fields are insufficient for a meaningful score. */
+  matchScoreAvailable?: boolean;
   closingDate: string; // ISO date string
   daysRemaining: number;
   publishedDate: string;
+  bidStartDate?: string;
   completionPeriodMonths: number;
   bidSystem: 'Two-Cover eProcurement' | 'Single-Stage Two-Bid' | 'EPC Turnkey';
   scopeSummary: string;

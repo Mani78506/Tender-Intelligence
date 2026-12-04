@@ -119,7 +119,7 @@ export function ShortlistedView({
                       </span>
                       <span aria-hidden="true">·</span>
                       <span className="text-emerald-700 font-semibold font-mono">
-                        {tender.matchScore}% Match
+                        {tender.matchScoreAvailable === false ? 'Match unavailable' : `${tender.matchScore}% Match`}
                       </span>
                       <span aria-hidden="true">·</span>
                       <span>

@@ -1,6 +1,7 @@
 import type { EligibilityStatus, Jurisdiction } from '../types/tender';
 
 export function formatCr(valueCr: number): string {
+  if (!Number.isFinite(valueCr) || valueCr <= 0) return 'Not available';
   return `₹${valueCr.toFixed(2)} Cr`;
 }
 
@@ -40,6 +41,8 @@ export function getEligibilityMeta(status: EligibilityStatus): {
   helper: string;
 } {
   switch (status) {
+    case 'UNKNOWN':
+      return { label: 'NOT AVAILABLE', shortLabel: 'Not available', badgeClass: 'bg-slate-100 text-slate-600 border border-slate-200', helper: 'Tender value not provided; verify eligibility on the portal' };
     case 'DIRECT_ELIGIBLE':
       return {
         label: 'DIRECT ELIGIBLE',
@@ -59,7 +62,7 @@ export function getEligibilityMeta(status: EligibilityStatus): {
         label: 'OUT OF TURNOVER RANGE',
         shortLabel: 'Out of Range',
         badgeClass: 'bg-slate-100 text-slate-600 border border-slate-200',
-        helper: 'Above ₹60 Cr turnover cap',
+        helper: 'Outside the configured turnover range',
       };
   }
 }

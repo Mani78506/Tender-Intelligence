@@ -68,6 +68,11 @@ async function startServer() {
         return;
       }
 
+      if (tender.sourceMode === 'live_html' && (tender.estimatedValueCr <= 0 || tender.district === 'Not available')) {
+        res.status(422).json({ error: 'Analysis requires a published tender value and location. Verify the tender details on the government portal first.', code: 'INCOMPLETE_TENDER' });
+        return;
+      }
+
       const analysis = await analyzeTenderWithGemini(tender);
       analysisCache.set(tenderId, analysis);
       res.json(analysis);
@@ -212,7 +217,7 @@ async function startServer() {
   } else {
     const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
-    app.get('/{*splat}', (_req, res) => {
+    app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }

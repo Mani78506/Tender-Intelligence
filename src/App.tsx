@@ -78,7 +78,7 @@ export default function App() {
   const [eligibilityFilter, setEligibilityFilter] = useState<'ALL' | EligibilityStatus>('ALL');
   const [categoryFilter, setCategoryFilter] = useState<'ALL' | TenderCategory>('ALL');
   const [closingSoonOnly, setClosingSoonOnly] = useState(false);
-  const [sortBy, setSortBy] = useState<SortOption>('MATCH_DESC');
+  const [sortBy, setSortBy] = useState<SortOption>('NEWEST');
 
   // Shortlist persistence
   const [shortlistedIds, setShortlistedIds] = useState<Set<string>>(() => loadShortlist());
@@ -332,6 +332,13 @@ export default function App() {
 
     const sorted = [...list];
     switch (sortBy) {
+      case 'NEWEST':
+        sorted.sort((a, b) => {
+          const startA = Date.parse(a.bidStartDate || '');
+          const startB = Date.parse(b.bidStartDate || '');
+          return (Number.isFinite(startB) ? startB : 0) - (Number.isFinite(startA) ? startA : 0);
+        });
+        break;
       case 'MATCH_DESC':
         sorted.sort((a, b) => b.matchScore - a.matchScore || a.daysRemaining - b.daysRemaining);
         break;
@@ -368,7 +375,7 @@ export default function App() {
       'Tirupati',
     ]);
     tenders.forEach((t) => {
-      if (t.district && t.district.trim()) base.add(t.district.trim());
+      if (t.district && t.district.trim() && t.district !== 'Not available') base.add(t.district.trim());
     });
     return Array.from(base);
   }, [tenders]);
@@ -429,7 +436,7 @@ export default function App() {
       'Portal URL',
     ];
     const rows = filteredTenders.map((t) => [
-      t.matchScore,
+      t.matchScoreAvailable === false ? 'Not available' : t.matchScore,
       t.jurisdiction,
       t.portalName,
       t.tenderNumber,
@@ -438,8 +445,8 @@ export default function App() {
       t.district,
       t.locationState,
       t.category,
-      t.estimatedValueCr.toFixed(2),
-      (t.estimatedValueCr * 1.5).toFixed(2),
+      t.estimatedValueCr > 0 ? t.estimatedValueCr.toFixed(2) : 'Not available',
+      t.estimatedValueCr > 0 ? (t.estimatedValueCr * 1.5).toFixed(2) : 'Not available',
       getEligibilityMeta(t.eligibility).label,
       formatDateShort(t.closingDate),
       t.daysRemaining,

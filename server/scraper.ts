@@ -1,4 +1,5 @@
 import * as cheerio from 'cheerio';
+import { chromium, type Page } from 'playwright';
 import { GoogleGenAI } from '@google/genai';
 import type {
   GroundingSource,
@@ -23,7 +24,7 @@ interface PortalDefinition {
 // Strict hardcoded allowlist of official Indian government procurement portals (prevents SSRF)
 const OFFICIAL_PORTALS: PortalDefinition[] = [
   {
-    name: 'Central Public Procurement Portal (CPPP)',
+    name: 'CPPP',
     jurisdiction: 'CENTRAL',
     domain: 'eprocure.gov.in',
     url: 'https://eprocure.gov.in/eprocure/app',
@@ -31,7 +32,7 @@ const OFFICIAL_PORTALS: PortalDefinition[] = [
     defaultDistrict: 'Hyderabad',
   },
   {
-    name: 'Telangana State eProcurement',
+    name: 'TS eProc',
     jurisdiction: 'TS',
     domain: 'tender.telangana.gov.in',
     url: 'https://tender.telangana.gov.in/',
@@ -39,7 +40,7 @@ const OFFICIAL_PORTALS: PortalDefinition[] = [
     defaultDistrict: 'Hyderabad',
   },
   {
-    name: 'Andhra Pradesh eProcurement',
+    name: 'AP eProc',
     jurisdiction: 'AP',
     domain: 'tender.apeprocurement.gov.in',
     url: 'https://tender.apeprocurement.gov.in/',
@@ -583,26 +584,52 @@ function parseLiveRowsFromHtml(html: string, portal: PortalDefinition): Tender[]
   const $ = cheerio.load(html);
   const extracted: Tender[] = [];
 
+  // State portals expose their public homepage tenders as cards, not tables.
+  const cards = portal.jurisdiction === 'TS' ? $('#tab1default .updateNag') : portal.jurisdiction === 'AP' ? $('#content1 .samer:has(.coli-id)') : $();
+  if (cards.length) {
+    const escape = (value: string) => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    let rows = '';
+    cards.each((_, card) => {
+      const item = $(card);
+      const id = item.find('.tCurrent, .coli-id').first().text().trim();
+      const title = (portal.jurisdiction === 'TS' ? item.find('.update-text p').last().text() : item.find('.tDesc').first().text()).replace(/\s+/g, ' ').trim();
+      const authority = title.match(/in Division\s*No:\s*(.+)$/i)?.[1] || portal.name;
+      let closing = item.find('.coli-date').text().trim();
+      if (portal.jurisdiction === 'TS') {
+        const parts = item.find('.update-split h4').map((__, el) => $(el).text().trim()).get();
+        if (parts.length >= 3) {
+          const now = new Date();
+          let parsed = new Date(`${parts[0]} ${parts[1]}, ${now.getFullYear()} ${parts[2]} GMT+0530`);
+          if (parsed.getTime() < now.getTime() - 180 * 86400000) parsed = new Date(`${parts[0]} ${parts[1]}, ${now.getFullYear() + 1} ${parts[2]} GMT+0530`);
+          if (!Number.isNaN(parsed.getTime())) closing = parsed.toISOString();
+        }
+      } else {
+        const m = closing.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})\s+(\d{1,2}):(\d{2})\s*(AM|PM)/i);
+        if (m) {
+          const hour = Number(m[4]) % 12 + (m[6].toUpperCase() === 'PM' ? 12 : 0);
+          closing = `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}T${String(hour).padStart(2, '0')}:${m[5]}:00+05:30`;
+        }
+      }
+      const value = title.match(/(?:Rs\.?\s*)?([\d,.]+)\s*(lakhs?|crores?|cr)\b/i);
+      const cr = value ? Number(value[1].replace(/,/g, '')) * (/lakh/i.test(value[2]) ? 0.01 : 1) : 0;
+      rows += `<tr>${[id, title, authority, closing, String(cr * 10000000)].map((x) => `<td>${escape(x)}</td>`).join('')}</tr>`;
+    });
+    return parseLiveRowsFromHtml(`<table><tr><th>Tender ID</th><th>Tender title</th><th>Authority</th><th>Closing date</th><th>Estimated value</th></tr>${rows}</table>`, portal);
+  }
+
   $('table tr').each((index, row) => {
     const cells = $(row)
       .find('td')
       .map((_, td) => $(td).text().replace(/\s+/g, ' ').trim())
-      .get()
-      .filter(Boolean);
+      .get();
 
     if (cells.length < 3) return;
     const combinedText = cells.join(' ');
     const lower = combinedText.toLowerCase();
 
-    const matchesDomain = RELEVANT_KEYWORDS.some((kw) => lower.includes(kw));
-    if (!matchesDomain) return;
-
-    if (portal.jurisdiction === 'CENTRAL') {
-      const matchesRegion = TS_AP_LOCATIONS.some((loc) => lower.includes(loc));
-      if (!matchesRegion) return;
-    }
-
-    const title = cells.find((c) => c.length >= 24) ?? cells[0];
+    const headers = $(row).closest('table').find('tr').first().find('th,td').map((_, cell) => $(cell).text().replace(/\s+/g, ' ').trim().toLowerCase()).get();
+    const field = (pattern: RegExp) => { const i = headers.findIndex((header) => pattern.test(header)); return i >= 0 ? cells[i] || '' : ''; };
+    const title = field(/title|work description|name of work|tender name/) || $(row).find('a').first().text().replace(/\s+/g, ' ').trim();
     if (!title || title.length < 18 || /captcha|login|javascript|menu|copyright/i.test(title)) {
       return;
     }
@@ -621,26 +648,33 @@ function parseLiveRowsFromHtml(html: string, portal: PortalDefinition): Tender[]
     }
 
     const valueMatch = combinedText.match(/(\d+(?:\.\d+)?)\s*(?:cr|crore)/i);
-    const estimatedValueCr = valueMatch ? Math.max(0.75, parseFloat(valueMatch[1])) : 11.5;
+    const valueCell = field(/estimated.*(value|cost)|tender value/);
+    const numericValue = Number(valueCell.replace(/[^\d.]/g, ''));
+    const estimatedValueCr = valueMatch ? parseFloat(valueMatch[1]) : numericValue > 0 ? numericValue / 10000000 : 0;
 
     const locationState: 'Telangana' | 'Andhra Pradesh' =
       lower.includes('andhra') || lower.includes('visakhapatnam') || lower.includes('vijayawada') || lower.includes('tirupati')
         ? 'Andhra Pradesh'
         : portal.defaultLocationState;
 
-    const district = normalizeDistrict(combinedText, locationState);
+    const rawDistrict = field(/district|location|place of work/);
+    const district = rawDistrict ? normalizeDistrict(rawDistrict, locationState) : 'Not available';
     const category = inferCategory(title);
     const now = new Date();
-    const daysRemaining = 6 + (index % 14);
-    const tenderNumber =
-      cells.find((c) => /[A-Z0-9]{2,}[/-][A-Z0-9/-]{3,}/.test(c))?.slice(0, 60) ??
-      `${portal.jurisdiction}/LIVE/2026-27/${1000 + index}`;
+    const dateText = field(/closing|submission.*(date|end)|bid.*end/);
+    const dateMatch = dateText.match(/(\d{1,2})[/-](\d{1,2})[/-](\d{4})(?:\s+(\d{1,2}):(\d{2}))?/);
+    const parsedDate = dateMatch ? new Date(`${dateMatch[3]}-${dateMatch[2].padStart(2, '0')}-${dateMatch[1].padStart(2, '0')}T${(dateMatch[4] || '23').padStart(2, '0')}:${dateMatch[5] || '59'}:00+05:30`) : new Date(dateText);
+    if (!dateText || Number.isNaN(parsedDate.getTime()) || parsedDate <= now) return;
+    const daysRemaining = Math.ceil((parsedDate.getTime() - now.getTime()) / 86400000);
+    const tenderNumber = field(/reference|tender\s*(id|number|no)/) || cells.find((c) => /[A-Z0-9]{2,}[/-][A-Z0-9/-]{3,}/i.test(c)) || '';
+    if (!tenderNumber) return;
+    const authority = field(/authority|department|organisation|organization|inviting/) || portal.name;
 
     extracted.push({
-      id: `live-html-${portal.jurisdiction.toLowerCase()}-${index}-${tenderNumber.replace(/[^a-zA-Z0-9]/g, '').slice(-8)}`,
+      id: `live-html-${portal.jurisdiction.toLowerCase()}-${tenderNumber.replace(/[^a-zA-Z0-9]/g, '').toLowerCase()}`,
       tenderNumber,
-      title: title.slice(0, 150),
-      authority: portal.name,
+      title,
+      authority,
       authorityShort: portal.jurisdiction === 'CENTRAL' ? 'CPPP' : portal.jurisdiction,
       jurisdiction: portal.jurisdiction,
       locationState,
@@ -652,19 +686,20 @@ function parseLiveRowsFromHtml(html: string, portal: PortalDefinition): Tender[]
       category,
       domainTags: ['Direct Portal HTML'],
       estimatedValueCr,
-      eligibility: classifyEligibility(estimatedValueCr),
-      matchScore: computePcmrMatchScore({
+      eligibility: estimatedValueCr > 0 ? classifyEligibility(estimatedValueCr) : 'UNKNOWN',
+      matchScoreAvailable: estimatedValueCr > 0 && district !== 'Not available',
+      matchScore: estimatedValueCr > 0 && district !== 'Not available' ? computePcmrMatchScore({
         title,
-        authority: portal.name,
+        authority,
         district,
         locationState,
         estimatedValueCr,
         category,
-      }),
-      closingDate: new Date(now.getTime() + daysRemaining * 86400000).toISOString(),
+      }) : 0,
+      closingDate: parsedDate.toISOString(),
       daysRemaining,
-      publishedDate: now.toISOString(),
-      completionPeriodMonths: 15,
+      publishedDate: '',
+      completionPeriodMonths: 0,
       bidSystem: portal.jurisdiction === 'CENTRAL' ? 'Single-Stage Two-Bid' : 'Two-Cover eProcurement',
       scopeSummary: `Live tender listing parsed directly from ${portal.domain}. Open the official portal link to inspect the full NIT and BOQ.`,
       keyMaterials: inferDefaultMaterials(category),
@@ -672,26 +707,127 @@ function parseLiveRowsFromHtml(html: string, portal: PortalDefinition): Tender[]
     });
   });
 
-  return extracted.slice(0, 8);
+  return extracted;
 }
 
-async function probeDirectNicPortal(portal: PortalDefinition): Promise<{
+async function enrichStateDetails(page: Page, tenders: Tender[], jurisdiction: Jurisdiction): Promise<number> {
+  let verified = 0;
+  for (const tender of tenders) {
+    try {
+      const html = await page.evaluate(async ({ tenderId, state }) => {
+        const links = Array.from(document.querySelectorAll<HTMLAnchorElement>(state === 'TS' ? '#tab1default .tCurrent' : '#content1 .coli-id'));
+        const link = links.find((item) => item.textContent?.trim() === tenderId);
+        const id = link?.getAttribute('onclick')?.match(/viewtender\((\d+)\)/)?.[1];
+        const form = document.forms.namedItem('loginForm');
+        if (!id || !form) return '';
+        const data = new FormData(form);
+        data.set('hdnPage', 'login.html');
+        data.set('hdnProcurementID', id);
+        if (state === 'TS') data.set('popUPRequestParameter', 'popUPRequestParameter');
+        const response = await fetch('/ViewTender.html', { method: 'POST', body: new URLSearchParams(data as unknown as Record<string, string>), signal: AbortSignal.timeout(4000) });
+        return response.ok ? response.text() : '';
+      }, { tenderId: tender.tenderNumber, state: jurisdiction });
+      if (!html) continue;
+      const $ = cheerio.load(html);
+      const fields = new Map<string, string>();
+      $('tr').each((_, row) => {
+        const cells = $(row).children('td,th').map((__, cell) => $(cell).text().replace(/\s+/g, ' ').trim()).get();
+        for (let i = 0; i + 1 < cells.length; i += 2) if (cells[i] && cells[i + 1]) fields.set(cells[i].toLowerCase(), cells[i + 1]);
+      });
+      const get = (pattern: RegExp) => [...fields].find(([key]) => pattern.test(key))?.[1] || '';
+      if (get(/^tender id$/).trim() !== tender.tenderNumber) continue;
+      const title = get(/^name of work$/);
+      const department = get(/^department name$/);
+      const reference = get(/^(ifb no.*notice number|tender notice number)$/);
+      const value = Number(get(/^estimated contract value/).replace(/[^\d.]/g, ''));
+      const months = Number(get(/^period of completion/));
+      if (title) tender.title = title;
+      if (department) { tender.authority = department; tender.authorityShort = department; }
+      if (reference) tender.referenceNumber = reference;
+      if (Number.isFinite(value) && value > 0) { tender.estimatedValueCr = value / 10000000; tender.eligibility = classifyEligibility(tender.estimatedValueCr); }
+      if (Number.isFinite(months) && months > 0) tender.completionPeriodMonths = months;
+      tender.detailStatus = 'verified';
+      verified++;
+    } catch { /* Keep the public listing if details are unavailable. */ }
+  }
+  return verified;
+}
+
+async function fetchStateActiveList(page: Page, portal: PortalDefinition): Promise<{ tenders: Tender[]; note: string }> {
+  const result = await page.evaluate(async () => {
+    const form = document.forms.namedItem('loginForm');
+    if (!form) throw new Error('Portal session form missing');
+    const initial = new FormData(form);
+    initial.set('hdnType', 'current');
+    const response = await fetch('/TenderDetailsHome.html', { method: 'POST', body: new URLSearchParams(initial as unknown as Record<string, string>), signal: AbortSignal.timeout(15000) });
+    if (!response.ok) throw new Error(`Search page HTTP ${response.status}`);
+    const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+    const searchForm = doc.querySelector<HTMLFormElement>('form#tenderDetailsHome');
+    if (!searchForm) throw new Error('Active search form missing');
+    const params = new URLSearchParams(new FormData(searchForm) as unknown as Record<string, string>);
+    params.delete('CSRFToken');
+    const rows: string[][] = [];
+    const signatures = new Set<string>();
+    let total = 0;
+    let complete = false;
+    let error = '';
+    for (let start = 0; start < 5000; start += 100) {
+      try {
+        params.set('iDisplayStart', String(start));
+        params.set('iDisplayLength', '100');
+        params.set('sEcho', String(start / 100 + 1));
+        const pageResponse = await fetch(`/TenderDetailsHomeJson.html?${params}`, { signal: AbortSignal.timeout(15000) });
+        if (!pageResponse.ok) throw new Error(`HTTP ${pageResponse.status}`);
+        const text = await pageResponse.text();
+        let data: { aaData?: string[][]; iTotalDisplayRecords?: string | number };
+        try { data = JSON.parse(text); } catch { data = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(text.trim()), c => c.charCodeAt(0)))); }
+        if (!Array.isArray(data.aaData)) throw new Error('Unexpected listing response');
+        total = Number(data.iTotalDisplayRecords) || total;
+        const batch = data.aaData;
+        const signature = batch.map((row) => row[1]).join('|');
+        if (batch.length && signatures.has(signature)) throw new Error('Portal repeated a page');
+        signatures.add(signature);
+        rows.push(...batch);
+        if (!batch.length || (total > 0 && rows.length >= total) || batch.length < 100) { complete = true; break; }
+      } catch (e) { error = e instanceof Error ? e.message : 'Page request failed'; break; }
+    }
+    return { rows, total, complete, error };
+  });
+  if (!result.rows.length) throw new Error(result.error || 'No rows returned by active search');
+  const escape = (v: string) => String(v || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const parsePortalDate = (value: string) => {
+    const m = String(value || '').match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})\s+(\d{1,2}):(\d{2})\s*(AM|PM)/i);
+    return m ? `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}T${String(Number(m[4]) % 12 + (m[6].toUpperCase() === 'PM' ? 12 : 0)).padStart(2, '0')}:${m[5]}:00+05:30` : '';
+  };
+  const rows = result.rows.map((row) => {
+    const date = parsePortalDate(row[7]);
+    return `<tr>${[row[1], row[4], row[0], date, row[5], row[2]].map((x) => `<td>${escape(x)}</td>`).join('')}</tr>`;
+  }).join('');
+  const tenders = parseLiveRowsFromHtml(`<table><tr><th>Tender ID</th><th>Name of Work</th><th>Department</th><th>Closing date</th><th>Estimated Contract Value</th><th>Notice reference</th></tr>${rows}</table>`, portal);
+  const refs = new Map(result.rows.map((r) => [String(r[1]), String(r[2] || '')]));
+  const starts = new Map(result.rows.map((r) => [String(r[1]), parsePortalDate(r[6])]));
+  tenders.forEach((tender) => { tender.referenceNumber = refs.get(tender.tenderNumber); tender.bidStartDate = starts.get(tender.tenderNumber); tender.detailStatus = 'listing_only'; });
+  return { tenders, note: `${result.complete ? 'All reported search pages retrieved' : 'Partial search'}: ${result.rows.length} of ${result.total || 'unknown'} portal rows; ${tenders.length} with future closing dates${result.error ? ` (${result.error})` : ''}. Portal totals may include closed or invalid records.` };
+}
+
+
+async function scrapeLiveNicPortals(): Promise<Array<{
   status: PortalSyncStatus;
   liveTenders: Tender[];
-}> {
+}>> {
+  let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+  try {
+    browser = await chromium.launch({ headless: true });
+    const context = await browser.newContext({ ignoreHTTPSErrors: true, userAgent: CHROME_HEADERS['User-Agent'] });
+    return await Promise.all(OFFICIAL_PORTALS.map(async (portal) => {
   const checkedAt = new Date().toISOString();
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 3800);
+  const page = await context.newPage();
+  page.setDefaultTimeout(15000);
 
   try {
-    const response = await fetch(portal.url, {
-      method: 'GET',
-      signal: controller.signal,
-      headers: CHROME_HEADERS,
-    });
-    clearTimeout(timeout);
+    const response = await page.goto(portal.url, { waitUntil: 'load', timeout: 15000 });
 
-    if (!response.ok) {
+    if (!response || !response.ok()) {
       return {
         status: {
           portal: portal.name,
@@ -699,17 +835,33 @@ async function probeDirectNicPortal(portal: PortalDefinition): Promise<{
           domain: portal.domain,
           status: 'fallback',
           fetchedCount: 0,
-          note: `Direct NIC request returned HTTP ${response.status}`,
+          note: `Portal returned HTTP ${response?.status() ?? 'unknown'}`,
           checkedAt,
         },
         liveTenders: [],
       };
     }
 
-    const html = await response.text();
+    await page.waitForLoadState('networkidle', { timeout: 4000 }).catch(() => {});
+    let html = '';
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try { html = await page.content(); break; }
+      catch (error) { if (attempt === 2) throw error; await page.waitForLoadState('load', { timeout: 3000 }).catch(() => {}); }
+    }
     const isCaptchaWall =
       /captcha|enter the characters|access denied|waf|incapsula/i.test(html) && html.length < 25000;
-    const liveTenders = parseLiveRowsFromHtml(html, portal);
+    let liveTenders = parseLiveRowsFromHtml(html, portal);
+    liveTenders.forEach((tender) => { tender.detailStatus = 'listing_only'; });
+    const verifiedDetails = portal.jurisdiction !== 'CENTRAL' ? await enrichStateDetails(page, liveTenders, portal.jurisdiction) : 0;
+    let coverageNote = '';
+    if (portal.jurisdiction !== 'CENTRAL') {
+      try {
+        const search = await fetchStateActiveList(page, portal);
+        const details = new Map(liveTenders.map((tender) => [tender.tenderNumber, tender]));
+        liveTenders = search.tenders.map((tender) => details.get(tender.tenderNumber)?.detailStatus === 'verified' ? { ...details.get(tender.tenderNumber)!, bidStartDate: tender.bidStartDate } : tender);
+        coverageNote = search.note;
+      } catch (error) { coverageNote = `Homepage preview only; active search failed: ${error instanceof Error ? error.message.split('\n')[0] : 'unknown error'}.`; }
+    }
 
     if (liveTenders.length > 0 && !isCaptchaWall) {
       return {
@@ -719,7 +871,7 @@ async function probeDirectNicPortal(portal: PortalDefinition): Promise<{
           domain: portal.domain,
           status: 'live',
           fetchedCount: liveTenders.length,
-          note: `Parsed ${liveTenders.length} live HTML tender rows directly from ${portal.domain}`,
+          note: `${coverageNote || `${liveTenders.length} portal listings.`} ${verifiedDetails} detail pages verified.`,
           checkedAt,
         },
         liveTenders,
@@ -733,7 +885,9 @@ async function probeDirectNicPortal(portal: PortalDefinition): Promise<{
         domain: portal.domain,
         status: 'fallback',
         fetchedCount: 0,
-        note: isCaptchaWall
+        note: /under maintenance|emergency situation/i.test(html)
+          ? 'Portal reports it is under maintenance'
+          : isCaptchaWall
           ? 'NIC CAPTCHA / WAF gateway detected on direct fetch'
           : 'Dynamic session-gated NIC table (no static HTML rows)',
         checkedAt,
@@ -741,8 +895,6 @@ async function probeDirectNicPortal(portal: PortalDefinition): Promise<{
       liveTenders: [],
     };
   } catch (err) {
-    clearTimeout(timeout);
-    const isAbort = err instanceof Error && err.name === 'AbortError';
     return {
       status: {
         portal: portal.name,
@@ -750,23 +902,31 @@ async function probeDirectNicPortal(portal: PortalDefinition): Promise<{
         domain: portal.domain,
         status: 'fallback',
         fetchedCount: 0,
-        note: isAbort
-          ? 'Direct NIC fetch timed out (>3.8s) on portal firewall'
-          : 'NIC firewall blocked direct cloud IP fetch',
+        note: `Browser request failed: ${err instanceof Error ? err.message.split('\n')[0].slice(0, 180) : 'unknown error'}`,
         checkedAt,
       },
       liveTenders: [],
     };
-  }
+  } finally { await page.close(); }
+    }));
+  } catch (err) {
+    return OFFICIAL_PORTALS.map((portal) => ({
+      status: { portal: portal.name, jurisdiction: portal.jurisdiction, domain: portal.domain, status: 'fallback' as const, fetchedCount: 0, checkedAt: new Date().toISOString(), note: `Browser unavailable: ${err instanceof Error ? err.message.split('\n')[0].slice(0, 180) : 'unknown error'}` },
+      liveTenders: [],
+    }));
+  } finally { await browser?.close(); }
 }
 
 function deduplicateTenders(tenders: Tender[]): Tender[] {
   const seen = new Set<string>();
+  const seenTitles = new Set<string>();
   const unique: Tender[] = [];
   for (const tender of tenders) {
-    const key = tender.tenderNumber.toLowerCase().replace(/[^a-z0-9]/g, '');
-    if (!key || seen.has(key)) continue;
+    const key = `${tender.jurisdiction}:${tender.tenderNumber.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
+    const title = tender.title.toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (seen.has(key) || (tender.sourceMode === 'live_grounded' && seenTitles.has(title))) continue;
     seen.add(key);
+    seenTitles.add(title);
     unique.push(tender);
   }
   return unique;
@@ -783,9 +943,9 @@ export async function fetchLiveOrCachedTenders(forceRefresh = false): Promise<Li
   }
 
   // Run Tier 1 (Gemini Google Search Grounding) & Tier 2 (Direct NIC Portal Fetch) concurrently
-  const [groundedResult, ...directResults] = await Promise.all([
+  const [groundedResult, directResults] = await Promise.all([
     fetchGeminiGroundedTenders(),
-    ...OFFICIAL_PORTALS.map((portal) => probeDirectNicPortal(portal)),
+    scrapeLiveNicPortals(),
   ]);
 
   const directTenders = directResults.flatMap((r) => r.liveTenders);
@@ -802,7 +962,7 @@ export async function fetchLiveOrCachedTenders(forceRefresh = false): Promise<Li
           ? r.status.note
           : isGroundedLive
             ? `${r.status.note} — covered via Gemini Live Search Grounding`
-            : `${r.status.note} — serving verified mirror dataset`,
+            : r.status.note,
     })),
   ];
 
@@ -810,13 +970,13 @@ export async function fetchLiveOrCachedTenders(forceRefresh = false): Promise<Li
   let syncLabel: string;
   let finalTenders: Tender[];
 
-  if (isGroundedLive) {
+  if (directTenders.length > 0) {
+    syncMode = 'live';
+    syncLabel = 'Live Real-Time Sync (Local Indian-IP Scraper)';
+    finalTenders = mergedLive;
+  } else if (isGroundedLive) {
     syncMode = 'live_grounded';
     syncLabel = 'Live Real-Time Sync (Google Grounded)';
-    finalTenders = mergedLive;
-  } else if (directTenders.length > 0) {
-    syncMode = 'live';
-    syncLabel = 'Live Direct NIC Portal Sync';
     finalTenders = mergedLive;
   } else {
     // Only fall back to static mirror if BOTH Gemini Search Grounding and direct NIC fetch fail

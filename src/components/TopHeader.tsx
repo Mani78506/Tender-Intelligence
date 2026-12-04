@@ -238,7 +238,7 @@ export function TopHeader({
                           )}
                           {portal.status === 'live'
                             ? `Live (${portal.fetchedCount})`
-                            : 'Bypassed'}
+                            : `Unavailable (${portal.fetchedCount})`}
                         </span>
                       </div>
                     ))}

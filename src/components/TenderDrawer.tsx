@@ -490,7 +490,11 @@ export function TenderDrawer({
 
                   {/* Scrollable Body */}
                   <div className="flex-1 overflow-y-auto px-6 py-5 space-y-5 bg-slate-50/50">
-                    {activeTab === 'AI_SUMMARY' ? (
+                    {activeTab === 'AI_SUMMARY' && tender.sourceMode === 'live_html' && tender.matchScoreAvailable === false ? (
+                      <div className="bg-white border border-amber-200 rounded-xl p-5 text-sm text-slate-700">
+                        The portal listing does not provide enough information to calculate a reliable match score or bid financials. Verify the tender value, location, eligibility and scope on the government portal.
+                      </div>
+                    ) : activeTab === 'AI_SUMMARY' ? (
                       <>
                         {/* Scope Snapshot */}
                         <div className="bg-white border border-slate-200 rounded-xl p-4">
