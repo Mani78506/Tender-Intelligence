@@ -1,7 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { Sidebar } from './components/Sidebar';
 import { TopHeader } from './components/TopHeader';
-import { KpiRow, type KpiQuickFilter } from './components/KpiRow';
 import { TenderTable, type SortOption } from './components/TenderTable';
 import { TenderDrawer } from './components/TenderDrawer';
 import { ToastStack, type ToastItem } from './components/Toast';
@@ -11,7 +10,9 @@ import {
   VendorsDirectoryView,
 } from './components/SecondaryViews';
 import type {
+  DrawerTab,
   EligibilityStatus,
+  FeedMeta,
   GroundingSource,
   LiveTendersResponse,
   PortalSyncStatus,
@@ -22,12 +23,52 @@ import type {
   Tender,
   TenderAIAnalysis,
   TenderCategory,
+  ValueBand,
   Vendor,
   WorkspaceTab,
 } from './types/tender';
-import { formatDateShort, getEligibilityMeta } from './utils/formatters';
+import { formatDateShort, getEligibilityMeta, getValueBand, hasPublishedValue } from './utils/formatters';
+import { getTenderRelevance } from './utils/relevance';
+import { buildSearchIndex, matchesQuery, parseQuery, scoreMatch, type SearchIndexEntry } from './utils/search';
+import { CompanyWorkspace, useCompanyData } from './components/CompanyWorkspace';
+import { loadAlertMode, notifyNewTenders, saveAlertMode, type AlertMode } from './utils/alerts';
+import { AddIrepsTender } from './components/AddIrepsTender';
+import { isAssistedActive, type AssistedStatus } from './types/ireps';
 
 const SHORTLIST_STORAGE_KEY = 'pcmr_shortlisted_tender_ids_v1';
+const SIDEBAR_STORAGE_KEY = 'pcmr_sidebar_collapsed_v1';
+
+const VIEW_TITLES: Partial<Record<SidebarView, string>> = {
+  INTELLIGENCE: 'All Live Tenders',
+  PREFERRED_TENDERS: 'Preferred for PCMR',
+  CLOSING_TENDERS: 'Closing Within 7 Days',
+  NEW_TENDERS: 'New in Last 24 Hours',
+};
+
+const TENDER_VIEWS: SidebarView[] = ['INTELLIGENCE', 'PREFERRED_TENDERS', 'CLOSING_TENDERS', 'NEW_TENDERS'];
+
+export interface PendingFeed {
+  response: LiveTendersResponse;
+  added: Tender[];
+  revised: Tender[];
+  removed: number;
+}
+
+/** What changed between the tenders on screen and a newer feed. */
+function diffFeeds(current: Tender[], next: Tender[]) {
+  const cur = new Map(current.map((t) => [t.id, t]));
+  const added = next.filter((t) => !cur.has(t.id));
+  const revised = next.filter((t) => {
+    const c = cur.get(t.id);
+    return !!c && Math.abs(Date.parse(c.closingDate) - Date.parse(t.closingDate)) >= 60_000;
+  });
+  const nextIds = new Set(next.map((t) => t.id));
+  return { added, revised, removed: current.filter((t) => !nextIds.has(t.id)).length };
+}
+
+const isPreferredForPcmr = (t: Tender) =>
+  t.jurisdiction !== 'CENTRAL' && getTenderRelevance(t.title, t.authority) === 'High Fit';
+const isClosingSoon = (t: Tender) => t.daysRemaining >= 0 && t.daysRemaining <= 7;
 
 function loadShortlist(): Set<string> {
   try {
@@ -54,6 +95,22 @@ function escapeCsvCell(value: string | number): string {
 export default function App() {
   const [activeView, setActiveView] = useState<SidebarView>('INTELLIGENCE');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(SIDEBAR_STORAGE_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SIDEBAR_STORAGE_KEY, sidebarCollapsed ? '1' : '0');
+    } catch {
+      // Ignore storage write issues
+    }
+  }, [sidebarCollapsed]);
+  const [pqTender, setPqTender] = useState<Tender | null>(null);
+  const company = useCompanyData();
 
   // Live portal tender feed state
   const [tenders, setTenders] = useState<Tender[]>([]);
@@ -65,6 +122,39 @@ export default function App() {
   const [loadingTenders, setLoadingTenders] = useState(true);
   const [isSyncing, setIsSyncing] = useState(false);
   const [feedError, setFeedError] = useState<string | null>(null);
+  const [feedMeta, setFeedMeta] = useState<FeedMeta | null>(null);
+  const [pendingFeed, setPendingFeed] = useState<PendingFeed | null>(null);
+  const [irepsDialogOpen, setIrepsDialogOpen] = useState(false);
+  const [assisted, setAssisted] = useState<AssistedStatus | null>(null);
+  const [alertMode, setAlertModeState] = useState<AlertMode>(() => loadAlertMode());
+  const appliedVersion = useRef<number | null>(null);
+  const pendingVersion = useRef<number | null>(null);
+  const tendersRef = useRef<Tender[]>([]);
+  const alertModeRef = useRef(alertMode);
+  useEffect(() => {
+    alertModeRef.current = alertMode;
+  }, [alertMode]);
+  const setAlertMode = useCallback((mode: AlertMode) => {
+    saveAlertMode(mode);
+    setAlertModeState(mode);
+  }, []);
+
+  /** Put a feed response on screen (single place that applies server data). */
+  const applyFeed = useCallback((data: LiveTendersResponse) => {
+    setTenders(data.tenders);
+    tendersRef.current = data.tenders;
+    setPortals(data.portals);
+    setGroundingSources(Array.isArray(data.groundingSources) ? data.groundingSources : []);
+    setSyncMode(data.syncMode);
+    setSyncLabel(data.syncLabel || 'Live Portal Sync');
+    setLastSyncedAt(data.lastSyncedAt);
+    if (data.feed) {
+      setFeedMeta(data.feed);
+      appliedVersion.current = data.feed.version;
+    }
+    pendingVersion.current = null;
+    setPendingFeed(null);
+  }, []);
 
   // Vendors & RFQ history
   const [vendors, setVendors] = useState<Vendor[]>([]);
@@ -72,8 +162,10 @@ export default function App() {
 
   // Global State Switcher + Filter Controls
   const [stateScope, setStateScope] = useState<StateScopeFilter>('ALL');
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>('PREFERRED');
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('ALL');
+  const [coreOnly, setCoreOnly] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [valueBand, setValueBand] = useState<ValueBand>('ALL');
   const [districtFilter, setDistrictFilter] = useState('ALL');
   const [eligibilityFilter, setEligibilityFilter] = useState<'ALL' | EligibilityStatus>('ALL');
   const [categoryFilter, setCategoryFilter] = useState<'ALL' | TenderCategory>('ALL');
@@ -85,9 +177,7 @@ export default function App() {
 
   // Slide-over drawer + AI Analysis cache
   const [selectedTender, setSelectedTender] = useState<Tender | null>(null);
-  const [drawerInitialTab, setDrawerInitialTab] = useState<'AI_SUMMARY' | 'VENDOR_RFQ'>(
-    'AI_SUMMARY'
-  );
+  const [drawerInitialTab, setDrawerInitialTab] = useState<DrawerTab>('PQ');
   const [analysesById, setAnalysesById] = useState<Record<string, TenderAIAnalysis>>({});
   const [analysisLoadingId, setAnalysisLoadingId] = useState<string | null>(null);
   const [analysisErrorsById, setAnalysisErrorsById] = useState<Record<string, string>>({});
@@ -136,28 +226,18 @@ export default function App() {
           throw new Error(`Sync failed with HTTP ${response.status}`);
         }
         const data = (await response.json()) as LiveTendersResponse;
-        setTenders(data.tenders);
-        setPortals(data.portals);
-        setGroundingSources(Array.isArray(data.groundingSources) ? data.groundingSources : []);
-        setSyncMode(data.syncMode);
-        setSyncLabel(data.syncLabel || 'Live Real-Time Sync (Google Grounded)');
-        setLastSyncedAt(data.lastSyncedAt);
+        applyFeed(data);
         if (data.refreshing) {
           if (forceRefresh) pushToast('Refresh started. Showing the previous results while portals respond.', 'info');
           void (async () => {
-            for (let attempt = 0; attempt < 18; attempt++) {
+            for (let attempt = 0; attempt < 26; attempt++) {
               await new Promise((resolve) => window.setTimeout(resolve, 5000));
               try {
                 const poll = await fetch('/api/tenders/live', { signal: AbortSignal.timeout(10000) });
                 if (!poll.ok) continue;
                 const next = (await poll.json()) as LiveTendersResponse;
                 if (next.refreshing) continue;
-                setTenders(next.tenders);
-                setPortals(next.portals);
-                setGroundingSources(Array.isArray(next.groundingSources) ? next.groundingSources : []);
-                setSyncMode(next.syncMode);
-                setSyncLabel(next.syncLabel);
-                setLastSyncedAt(next.lastSyncedAt);
+                applyFeed(next);
                 if (forceRefresh) pushToast(`${next.syncLabel}: ${next.tenders.length} tenders available.`);
                 return;
               } catch { /* Retry while the refresh is in progress. */ }
@@ -165,9 +245,8 @@ export default function App() {
             if (forceRefresh) pushToast('Refresh is taking longer than expected. Existing results remain visible.', 'info');
           })();
         } else if (forceRefresh) {
-          pushToast(
-            `${data.syncLabel}: ${data.tenders.length} tenders synced across TS, AP & Central.`
-          );
+          const at = data.feed?.lastSuccessAt ? new Date(data.feed.lastSuccessAt).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }) : null;
+          pushToast(at ? `Feed is up to date — portals were synced at ${at}.` : `${data.tenders.length} tenders available.`, 'info');
         }
       } catch (err) {
         setFeedError(
@@ -182,8 +261,117 @@ export default function App() {
         setIsSyncing(false);
       }
     },
-    [pushToast]
+    [pushToast, applyFeed]
   );
+
+  const pendingFeedRef = useRef<PendingFeed | null>(null);
+  useEffect(() => {
+    pendingFeedRef.current = pendingFeed;
+  }, [pendingFeed]);
+  const applyPendingFeed = useCallback(() => {
+    const p = pendingFeedRef.current;
+    if (p) applyFeed(p.response);
+  }, [applyFeed]);
+
+  /*
+   * Automatic updates: poll the cheap /status endpoint every minute. When the server's feed version
+   * changes, fetch the new feed and compare with what is on screen. Unchanged → apply silently;
+   * new / revised / removed tenders → show an "updates available" banner (never reshuffle mid-work)
+   * and fire desktop alerts. Polls in background tabs only when alerts are enabled.
+   */
+  useEffect(() => {
+    let stopped = false;
+    let busy = false;
+    const check = async () => {
+      if (busy || (document.hidden && alertModeRef.current === 'off')) return;
+      busy = true;
+      try {
+        const r = await fetch('/api/tenders/status', { cache: 'no-store', signal: AbortSignal.timeout(10000) });
+        if (!r.ok) return;
+        const meta = (await r.json()) as FeedMeta;
+        if (stopped) return;
+        setFeedMeta(meta);
+        if (meta.refreshing || appliedVersion.current === null) return;
+        if (meta.version === appliedVersion.current || meta.version === pendingVersion.current) return;
+        const lr = await fetch('/api/tenders/live', { cache: 'no-store', signal: AbortSignal.timeout(25000) });
+        if (!lr.ok || stopped) return;
+        const next = (await lr.json()) as LiveTendersResponse;
+        const d = diffFeeds(tendersRef.current, next.tenders);
+        if (!tendersRef.current.length || (!d.added.length && !d.revised.length && !d.removed)) {
+          applyFeed(next);
+          return;
+        }
+        pendingVersion.current = next.feed?.version ?? meta.version;
+        setPendingFeed({ response: next, ...d });
+        const announced = notifyNewTenders(d.added, alertModeRef.current, isPreferredForPcmr, () => {
+          applyFeed(next);
+          setActiveView('NEW_TENDERS');
+        });
+        if (!document.hidden && d.added.length) {
+          pushToast(
+            announced.length
+              ? `${announced.length} new ${alertModeRef.current === 'preferred' ? 'PCMR-preferred ' : ''}tender${announced.length > 1 ? 's' : ''} published — click "Show updates".`
+              : `${d.added.length} new tender${d.added.length > 1 ? 's' : ''} available — click "Show updates".`,
+            'info'
+          );
+        }
+      } catch {
+        /* network blip — try again next tick */
+      } finally {
+        busy = false;
+      }
+    };
+    const id = window.setInterval(() => void check(), 60_000);
+    const onVisible = () => {
+      if (!document.hidden) void check();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      stopped = true;
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [applyFeed, pushToast]);
+
+  /* ---------- Assisted IREPS sync (user logs in; visible tenders are imported) ---------- */
+  const startAssistedSync = useCallback(async () => {
+    try {
+      const res = await fetch('/api/ireps/assisted-sync', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ timeoutSec: 120 }) });
+      setAssisted((await res.json()) as AssistedStatus);
+    } catch {
+      setAssisted({ id: null, state: 'error', message: 'Could not reach the server to start the IREPS session.', startedAt: null, loginDeadline: null, captured: 0, skipped: 0, errorCode: 'BROWSER' });
+    }
+  }, []);
+  const cancelAssistedSync = useCallback(async () => {
+    await fetch('/api/ireps/assisted-sync/cancel', { method: 'POST' }).catch(() => {});
+  }, []);
+
+  // Resume the banner if a session is already running (e.g. page reloaded)
+  useEffect(() => {
+    fetch('/api/ireps/assisted-sync')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((st: AssistedStatus | null) => st && isAssistedActive(st) && setAssisted(st))
+      .catch(() => {});
+  }, []);
+
+  // Poll progress while a session is active; import into the register when it finishes
+  const assistedActive = isAssistedActive(assisted);
+  useEffect(() => {
+    if (!assistedActive) return;
+    const id = window.setInterval(async () => {
+      try {
+        const st = (await (await fetch('/api/ireps/assisted-sync', { cache: 'no-store' })).json()) as AssistedStatus;
+        setAssisted(st);
+        if (st.state === 'done') {
+          pushToast(`IREPS: ${st.added ?? 0} new, ${st.updated ?? 0} refreshed tender(s) imported from your session.`);
+          void loadTenders(false);
+        }
+      } catch {
+        /* keep polling */
+      }
+    }, 1500);
+    return () => window.clearInterval(id);
+  }, [assistedActive, pushToast, loadTenders]);
 
   // Fetch initial tenders, vendors, and RFQ history
   useEffect(() => {
@@ -249,57 +437,31 @@ export default function App() {
       if (activeTab !== 'PREFERRED') setActiveTab('AP');
     } else if (scope === 'CENTRAL') {
       if (activeTab !== 'PREFERRED') setActiveTab('CENTRAL');
+    } else if (scope === 'IREPS') {
+      if (activeTab !== 'PREFERRED') setActiveTab('IREPS');
     } else {
-      if (activeTab === 'TS' || activeTab === 'AP' || activeTab === 'CENTRAL') {
+      if (activeTab === 'TS' || activeTab === 'AP' || activeTab === 'CENTRAL' || activeTab === 'IREPS') {
         setActiveTab('ALL');
       }
     }
   };
 
-  const handleTabChange = (tab: WorkspaceTab) => {
-    setActiveTab(tab);
-    if (tab === 'TS' || tab === 'AP' || tab === 'CENTRAL') {
-      setStateScope(tab);
-    } else if (tab === 'ALL') {
-      setStateScope('ALL');
-    }
-  };
+  // Search: index built once per feed refresh; query deferred so typing never blocks
+  const deferredQuery = useDeferredValue(searchQuery);
+  const parsedQuery = useMemo(() => parseQuery(deferredQuery), [deferredQuery]);
+  const searchIndex = useMemo(() => {
+    const map = new Map<string, SearchIndexEntry>();
+    for (const t of tenders) map.set(t.id, buildSearchIndex(t));
+    return map;
+  }, [tenders]);
+  const relevanceRank = useMemo(() => {
+    const rank = { 'High Fit': 2, 'Civil Match': 1, General: 0 } as const;
+    const map = new Map<string, number>();
+    for (const t of tenders) map.set(t.id, rank[getTenderRelevance(t.title, t.authority)]);
+    return map;
+  }, [tenders]);
 
-  // Interactive KPI Card Quick-Filter Handler
-  const handleKpiQuickFilter = (filter: KpiQuickFilter) => {
-    if (filter === 'ALL') {
-      setEligibilityFilter('ALL');
-      setClosingSoonOnly(false);
-      setActiveTab(stateScope === 'ALL' ? 'ALL' : stateScope);
-    } else if (filter === 'PREFERRED') {
-      setEligibilityFilter('ALL');
-      setClosingSoonOnly(false);
-      setActiveTab('PREFERRED');
-    } else if (filter === 'DIRECT_ELIGIBLE') {
-      setClosingSoonOnly(false);
-      setEligibilityFilter((prev) =>
-        prev === 'DIRECT_ELIGIBLE' ? 'ALL' : 'DIRECT_ELIGIBLE'
-      );
-      if (activeTab === 'PREFERRED') {
-        setActiveTab(stateScope === 'ALL' ? 'ALL' : stateScope);
-      }
-    } else if (filter === 'CLOSING_7D') {
-      setClosingSoonOnly((prev) => !prev);
-      setSortBy('CLOSING_ASC');
-      if (activeTab === 'PREFERRED') {
-        setActiveTab(stateScope === 'ALL' ? 'ALL' : stateScope);
-      }
-    }
-  };
-
-  const activeKpiQuickFilter: KpiQuickFilter | null = useMemo(() => {
-    if (closingSoonOnly) return 'CLOSING_7D';
-    if (eligibilityFilter === 'DIRECT_ELIGIBLE') return 'DIRECT_ELIGIBLE';
-    if (activeTab === 'PREFERRED') return 'PREFERRED';
-    return 'ALL';
-  }, [closingSoonOnly, eligibilityFilter, activeTab]);
-
-  // Tenders scoped by Global State Quick-Switcher (feeds State-Aware KPI Cards)
+  // Tenders scoped by the toolbar state pills
   const stateScopedTenders = useMemo(() => {
     if (stateScope === 'ALL') return tenders;
     return tenders.filter((t) => t.jurisdiction === stateScope);
@@ -312,6 +474,7 @@ export default function App() {
       TS: tenders.filter((t) => t.jurisdiction === 'TS').length,
       AP: tenders.filter((t) => t.jurisdiction === 'AP').length,
       CENTRAL: tenders.filter((t) => t.jurisdiction === 'CENTRAL').length,
+      IREPS: tenders.filter((t) => t.jurisdiction === 'IREPS').length,
       ALL: tenders.length,
     };
   }, [tenders, stateScopedTenders]);
@@ -328,15 +491,24 @@ export default function App() {
       list = tenders.filter((t) => t.jurisdiction === 'AP');
     } else if (activeTab === 'CENTRAL') {
       list = tenders.filter((t) => t.jurisdiction === 'CENTRAL');
+    } else if (activeTab === 'IREPS') {
+      list = tenders.filter((t) => t.jurisdiction === 'IREPS');
     } else {
       list = stateScopedTenders;
     }
 
+    if (coreOnly) list = list.filter((t) => getTenderRelevance(t.title, t.authority) === 'High Fit');
+    if (activeView === 'PREFERRED_TENDERS') list = list.filter(isPreferredForPcmr);
+    if (activeView === 'CLOSING_TENDERS') list = list.filter(isClosingSoon);
+    if (activeView === 'NEW_TENDERS') list = list.filter((t) => t.isNew);
     if (districtFilter !== 'ALL') {
       list = list.filter((t) => t.district === districtFilter);
     }
     if (eligibilityFilter !== 'ALL') {
       list = list.filter((t) => t.eligibility === eligibilityFilter);
+    }
+    if (valueBand !== 'ALL') {
+      list = list.filter((t) => getValueBand(t.estimatedValueCr) === valueBand);
     }
     if (categoryFilter !== 'ALL') {
       list = list.filter((t) => t.category === categoryFilter);
@@ -345,47 +517,63 @@ export default function App() {
       list = list.filter((t) => t.daysRemaining <= 7);
     }
 
-    const q = searchQuery.trim().toLowerCase();
-    if (q) {
-      list = list.filter((t) =>
-        `${t.tenderNumber} ${t.title} ${t.authority} ${t.authorityShort} ${t.district} ${t.locationState} ${t.category} ${t.domainTags.join(' ')}`
-          .toLowerCase()
-          .includes(q)
-      );
+    if (parsedQuery.terms.length) {
+      list = list.filter((t) => {
+        const entry = searchIndex.get(t.id);
+        return entry ? matchesQuery(entry, parsedQuery) : false;
+      });
     }
 
     const sorted = [...list];
     switch (sortBy) {
-      case 'NEWEST':
-        sorted.sort((a, b) => {
-          const startA = Date.parse(a.bidStartDate || '');
-          const startB = Date.parse(b.bidStartDate || '');
-          return (Number.isFinite(startB) ? startB : 0) - (Number.isFinite(startA) ? startA : 0);
-        });
+      case 'NEWEST': {
+        // Newest by bid start, falling back to published date; undated tenders last
+        const ts = (t: Tender) => {
+          const v = Date.parse(t.bidStartDate || t.publishedDate || '');
+          return Number.isFinite(v) ? v : -Infinity;
+        };
+        sorted.sort((a, b) => ts(b) - ts(a) || a.daysRemaining - b.daysRemaining);
         break;
+      }
+      case 'BEST_MATCH': {
+        const scores = new Map(sorted.map((t) => [t.id, parsedQuery.terms.length ? scoreMatch(searchIndex.get(t.id)!, t, parsedQuery) : 0]));
+        sorted.sort((a, b) => scores.get(b.id)! - scores.get(a.id)! || a.daysRemaining - b.daysRemaining);
+        break;
+      }
       case 'MATCH_DESC':
-        sorted.sort((a, b) => b.matchScore - a.matchScore || a.daysRemaining - b.daysRemaining);
+        sorted.sort((a, b) => (relevanceRank.get(b.id) ?? 0) - (relevanceRank.get(a.id) ?? 0) || a.daysRemaining - b.daysRemaining);
         break;
       case 'CLOSING_ASC':
         sorted.sort((a, b) => a.daysRemaining - b.daysRemaining || b.matchScore - a.matchScore);
         break;
       case 'VALUE_DESC':
-        sorted.sort((a, b) => b.estimatedValueCr - a.estimatedValueCr);
+      case 'VALUE_ASC': {
+        // Tenders without a published value ("Refer NIT") always go last
+        const dir = sortBy === 'VALUE_DESC' ? -1 : 1;
+        sorted.sort((a, b) => {
+          const va = hasPublishedValue(a.estimatedValueCr) ? a.estimatedValueCr : null;
+          const vb = hasPublishedValue(b.estimatedValueCr) ? b.estimatedValueCr : null;
+          if (va === null || vb === null) return va === vb ? 0 : va === null ? 1 : -1;
+          return (va - vb) * dir;
+        });
         break;
-      case 'VALUE_ASC':
-        sorted.sort((a, b) => a.estimatedValueCr - b.estimatedValueCr);
-        break;
+      }
     }
     return sorted;
   }, [
     tenders,
     stateScopedTenders,
     activeTab,
+    activeView,
     districtFilter,
     eligibilityFilter,
     categoryFilter,
+    valueBand,
     closingSoonOnly,
-    searchQuery,
+    coreOnly,
+    parsedQuery,
+    searchIndex,
+    relevanceRank,
     sortBy,
   ]);
 
@@ -404,29 +592,56 @@ export default function App() {
     return Array.from(base);
   }, [tenders]);
 
+  const valueBandCounts = useMemo(() => {
+    const c: Record<ValueBand, number> = { ALL: stateScopedTenders.length, UPTO_1: 0, B1_10: 0, B10_50: 0, ABOVE_50: 0, NA: 0 };
+    for (const t of stateScopedTenders) c[getValueBand(t.estimatedValueCr)]++;
+    return c;
+  }, [stateScopedTenders]);
+
+  // Typing a search switches to "Best match" ordering; clearing it restores the previous order
+  const handleSearchChange = useCallback(
+    (val: string) => {
+      const had = searchQuery.trim().length > 0;
+      const has = val.trim().length > 0;
+      if (!had && has) setSortBy((s) => (s === 'NEWEST' ? 'BEST_MATCH' : s));
+      if (had && !has) setSortBy((s) => (s === 'BEST_MATCH' ? 'NEWEST' : s));
+      setSearchQuery(val);
+    },
+    [searchQuery]
+  );
+
+  const preferredCount = useMemo(() => tenders.filter(isPreferredForPcmr).length, [tenders]);
+  const closingCount = useMemo(() => tenders.filter(isClosingSoon).length, [tenders]);
+  const newCount = useMemo(() => tenders.filter((t) => t.isNew).length, [tenders]);
+
   const shortlistedTenders = useMemo(
     () => tenders.filter((t) => shortlistedIds.has(t.id)),
     [tenders, shortlistedIds]
   );
 
   const hasActiveFilters =
+    coreOnly ||
     districtFilter !== 'ALL' ||
     eligibilityFilter !== 'ALL' ||
     categoryFilter !== 'ALL' ||
+    valueBand !== 'ALL' ||
     closingSoonOnly ||
     searchQuery.trim().length > 0;
 
   const handleResetFilters = () => {
+    setCoreOnly(false);
     setDistrictFilter('ALL');
     setEligibilityFilter('ALL');
     setCategoryFilter('ALL');
     setClosingSoonOnly(false);
     setSearchQuery('');
+    setValueBand('ALL');
+    setSortBy((s) => (s === 'BEST_MATCH' ? 'NEWEST' : s));
     setStateScope('ALL');
     setActiveTab('ALL');
   };
 
-  const handleToggleShortlist = (tenderId: string) => {
+  const handleToggleShortlist = useCallback((tenderId: string) => {
     setShortlistedIds((prev) => {
       const next = new Set(prev);
       if (next.has(tenderId)) {
@@ -438,7 +653,7 @@ export default function App() {
       }
       return next;
     });
-  };
+  }, [pushToast]);
 
   const handleExportCsv = () => {
     if (filteredTenders.length === 0) return;
@@ -493,13 +708,10 @@ export default function App() {
     pushToast(`Exported ${filteredTenders.length} tenders to CSV bid register.`);
   };
 
-  const handleOpenTender = (
-    tender: Tender,
-    tab: 'AI_SUMMARY' | 'VENDOR_RFQ' = 'AI_SUMMARY'
-  ) => {
+  const handleOpenTender = useCallback((tender: Tender, tab: DrawerTab = 'PQ') => {
     setDrawerInitialTab(tab);
     setSelectedTender(tender);
-  };
+  }, []);
 
   // Prev / Next stepping within currently visible tender list (or full list if opened from shortlist/vendors)
   const drawerStepList = useMemo(() => {
@@ -535,32 +747,54 @@ export default function App() {
     setRfqHistory((prev) => [record, ...prev]);
   };
 
+  const isTenderView = TENDER_VIEWS.includes(activeView);
+  const viewBaseCount =
+    activeView === 'PREFERRED_TENDERS' ? preferredCount : activeView === 'CLOSING_TENDERS' ? closingCount : activeView === 'NEW_TENDERS' ? newCount : tenders.length;
+
   return (
-    <div className="min-h-screen flex bg-slate-50 text-slate-900">
-      {/* Executive Dark Sidebar */}
+    <div className="flex h-screen overflow-hidden bg-slate-100/70 text-slate-900">
+      {/* Collapsible folder sidebar */}
       <Sidebar
         activeView={activeView}
-        onSelectView={setActiveView}
+        onSelectView={(view) => {
+          setActiveView(view);
+          if (TENDER_VIEWS.includes(view)) {
+            setStateScope('ALL');
+            setActiveTab('ALL');
+            setCoreOnly(false);
+            setClosingSoonOnly(false);
+          }
+          if (view === 'PQ_CHECK') setPqTender(null);
+        }}
         totalTendersCount={tenders.length}
+        preferredCount={preferredCount}
+        closingCount={closingCount}
+        newCount={newCount}
         shortlistedCount={shortlistedTenders.length}
         vendorsCount={vendors.length}
         rfqCount={rfqHistory.length}
+        certificateCount={company.data.certificates.length}
+        annualTurnover={company.data.turnover[0] || ''}
+        collapsed={sidebarCollapsed}
+        onToggleCollapsed={() => setSidebarCollapsed((value) => !value)}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
       />
 
-      {/* Main Content Workspace */}
-      <div className="flex-1 flex flex-col min-w-0">
+      {/* Main workspace */}
+      <div className="flex min-w-0 flex-1 flex-col">
         <TopHeader
           stateScope={stateScope}
           onChangeStateScope={(scope) => {
             handleGlobalStateChange(scope);
-            if (activeView !== 'INTELLIGENCE') setActiveView('INTELLIGENCE');
+            if (!isTenderView) setActiveView('INTELLIGENCE');
           }}
           searchQuery={searchQuery}
+          searchPending={searchQuery !== deferredQuery}
+          resultCount={filteredTenders.length}
           onSearchChange={(val) => {
-            setSearchQuery(val);
-            if (activeView !== 'INTELLIGENCE') setActiveView('INTELLIGENCE');
+            handleSearchChange(val);
+            if (!isTenderView) setActiveView('INTELLIGENCE');
           }}
           syncMode={syncMode}
           syncLabel={syncLabel}
@@ -570,78 +804,66 @@ export default function App() {
           isSyncing={isSyncing}
           onSyncNow={() => void loadTenders(true)}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
+          tabCounts={tabCounts}
+          valueBand={valueBand}
+          valueBandCounts={valueBandCounts}
+          onValueBandChange={(band) => {
+            setValueBand(band);
+            if (!isTenderView) setActiveView('INTELLIGENCE');
+          }}
+          categoryFilter={categoryFilter}
+          feedMeta={feedMeta}
+          alertMode={alertMode}
+          onAlertModeChange={setAlertMode}
+          onCategoryChange={(value) => {
+            setCategoryFilter(value);
+            if (!isTenderView) setActiveView('INTELLIGENCE');
+          }}
         />
 
-        <main className="flex-1 px-4 sm:px-6 lg:px-8 py-6 max-w-[1600px] w-full mx-auto space-y-6">
+        <main className={`min-h-0 flex-1 p-2.5 sm:p-3 ${isTenderView ? 'flex flex-col gap-2.5 overflow-hidden' : 'overflow-y-auto'}`}>
           {feedError && (
-            <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 flex items-center justify-between gap-3 text-xs text-red-900">
+            <div className="flex shrink-0 items-center justify-between gap-3 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-900">
               <span>{feedError}</span>
               <button
                 type="button"
                 onClick={() => void loadTenders(true)}
-                className="rounded-lg bg-red-700 px-3 py-1 font-semibold text-white hover:bg-red-800 cursor-pointer whitespace-nowrap"
+                className="whitespace-nowrap rounded bg-red-700 px-2.5 py-1 font-semibold text-white hover:bg-red-800"
               >
-                Retry Sync
+                Retry sync
               </button>
             </div>
           )}
 
-          {activeView === 'INTELLIGENCE' && (
-            <>
-              {/* Workspace Heading */}
-              <div className="flex flex-wrap items-end justify-between gap-3">
-                <div>
-                  <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900">
-                    Government Tender Intelligence &amp; Pre-Bid Matching
-                  </h1>
-                  <p className="text-xs text-slate-500 mt-1">
-                    PCMR Infrastructure Private Limited · Turnover PQ Filter: ₹50L–₹25 Cr Direct · ₹25–₹60 Cr JV · Click any KPI card to quick-filter
-                  </p>
-                </div>
-                <div className="text-xs text-slate-500 hidden md:flex items-center gap-2">
-                  <span>Core Domains:</span>
-                  <span className="font-medium text-slate-700">
-                    UGD · WTP/STP · ELSR · RCC Storm Drains · Port Civil · Interiors
-                  </span>
-                </div>
-              </div>
-
-              {/* 4 Interactive State-Aware KPI Summary Cards */}
-              <KpiRow
-                scopedTenders={stateScopedTenders}
-                stateScope={stateScope}
-                loading={loadingTenders}
-                activeQuickFilter={activeKpiQuickFilter}
-                onSelectQuickFilter={handleKpiQuickFilter}
-              />
-
-              {/* Main Filterable Tender Intelligence Table */}
+          {isTenderView && (
+            <div className="min-h-0 flex-1">
               <TenderTable
+                title={VIEW_TITLES[activeView] ?? 'Tenders'}
+                totalCount={viewBaseCount}
                 tenders={filteredTenders}
                 loading={loadingTenders}
-                activeTab={activeTab}
-                onTabChange={handleTabChange}
-                tabCounts={tabCounts}
-                availableDistricts={availableDistricts}
-                districtFilter={districtFilter}
-                onDistrictChange={setDistrictFilter}
-                eligibilityFilter={eligibilityFilter}
-                onEligibilityChange={setEligibilityFilter}
-                categoryFilter={categoryFilter}
-                onCategoryChange={setCategoryFilter}
-                closingSoonOnly={closingSoonOnly}
-                onToggleClosingSoon={() => setClosingSoonOnly((prev) => !prev)}
                 sortBy={sortBy}
                 onSortChange={setSortBy}
-                hasActiveFilters={hasActiveFilters}
+                isSearching={parsedQuery.terms.length > 0}
+                hasActiveFilters={hasActiveFilters || stateScope !== 'ALL'}
                 onResetFilters={handleResetFilters}
                 onExportCsv={handleExportCsv}
                 shortlistedIds={shortlistedIds}
                 onToggleShortlist={handleToggleShortlist}
                 onOpenTender={handleOpenTender}
                 selectedTenderId={selectedTender?.id ?? null}
+                irepsMode={stateScope === 'IREPS'}
+                onAddIreps={() => setIrepsDialogOpen(true)}
+                assisted={assisted}
+                onAssistedSync={() => void startAssistedSync()}
+                onAssistedCancel={() => void cancelAssistedSync()}
+                onAssistedDismiss={() => setAssisted(null)}
+                pendingUpdate={pendingFeed ? { added: pendingFeed.added.length, revised: pendingFeed.revised.length, removed: pendingFeed.removed } : null}
+                onApplyUpdate={applyPendingFeed}
+                highlight={parsedQuery.highlight}
+                resultKey={`${activeView}|${stateScope}|${valueBand}|${categoryFilter}|${sortBy}|${parsedQuery.terms.join(' ')}`}
               />
-            </>
+            </div>
           )}
 
           {activeView === 'SHORTLIST' && (
@@ -662,15 +884,16 @@ export default function App() {
           )}
 
           {activeView === 'RFQ_LOG' && (
-            <RfqLogView
-              history={rfqHistory}
-              onBackToIntelligence={() => setActiveView('INTELLIGENCE')}
-            />
+            <RfqLogView history={rfqHistory} onBackToIntelligence={() => setActiveView('INTELLIGENCE')} />
+          )}
+
+          {(['PQ_CHECK', 'BID_TRACKER', 'QUOTE_COMPARISON', 'CERTIFICATES', 'QUANTITIES', 'FINANCIALS'] as SidebarView[]).includes(activeView) && (
+            <CompanyWorkspace view={activeView} store={company} selectedTender={pqTender} onNavigate={setActiveView} />
           )}
         </main>
       </div>
 
-      {/* Animated Slide-Over AI Analysis & State-Matched Vendor RFQ Drawer */}
+      {/* Analyze slide-over drawer */}
       <TenderDrawer
         tender={selectedTender}
         initialTab={drawerInitialTab}
@@ -681,6 +904,7 @@ export default function App() {
         onStepPrev={handleStepPrev}
         onStepNext={handleStepNext}
         vendors={vendors}
+        company={company.data}
         analysis={selectedTender ? analysesById[selectedTender.id] ?? null : null}
         analysisLoading={selectedTender !== null && analysisLoadingId === selectedTender.id}
         analysisError={selectedTender ? analysisErrorsById[selectedTender.id] ?? null : null}
@@ -688,11 +912,43 @@ export default function App() {
         isShortlisted={selectedTender ? shortlistedIds.has(selectedTender.id) : false}
         onToggleShortlist={handleToggleShortlist}
         onRfqDispatched={handleRfqDispatched}
-        onViewRfqLog={() => setActiveView('RFQ_LOG')}
+        onViewRfqLog={() => {
+          setSelectedTender(null);
+          setActiveView('RFQ_LOG');
+        }}
+        onOpenPq={(tender) => {
+          setPqTender(tender);
+          setSelectedTender(null);
+          setActiveView('PQ_CHECK');
+        }}
+        onNavigate={(view) => {
+          setSelectedTender(null);
+          setActiveView(view);
+        }}
         onNotify={pushToast}
+        onRemoveManual={async (tender) => {
+          const res = await fetch(`/api/tenders/manual/${encodeURIComponent(tender.id)}`, { method: 'DELETE' }).catch(() => null);
+          if (!res || !res.ok) {
+            pushToast('Could not remove the tender. Please retry.', 'info');
+            return;
+          }
+          setSelectedTender(null);
+          pushToast(`Removed ${tender.tenderNumber} from the register.`, 'info');
+          void loadTenders(false);
+        }}
       />
 
-      {/* Action Confirmation Toast Stack */}
+      <AddIrepsTender
+        open={irepsDialogOpen}
+        onClose={() => setIrepsDialogOpen(false)}
+        onAdded={(tender) => {
+          setIrepsDialogOpen(false);
+          pushToast(`IREPS tender ${tender.tenderNumber} added to the register.`);
+          void loadTenders(false);
+          handleOpenTender(tender, 'PQ');
+        }}
+      />
+
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
     </div>
   );

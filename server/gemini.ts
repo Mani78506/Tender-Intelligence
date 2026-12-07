@@ -2,7 +2,7 @@ import { GoogleGenAI, Type } from '@google/genai';
 import type { Tender, TenderAIAnalysis } from '../src/types/tender.ts';
 import { PCMR_PROFILE } from './data/tenders.ts';
 
-const MODEL_NAME = 'gemini-4-hydrogen';
+import { generateWithFallback } from './geminiConfig.ts';
 
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -68,8 +68,7 @@ Produce a precise, executive-ready JSON pre-bid evaluation containing:
 7. siteAndApprovalChecklist: 4 to 5 state- and authority-specific pre-bid and execution approvals (specifically naming ${tender.authorityShort} / ${tender.district} / ${tender.locationState} requirements such as HMDA/GHMC utility shifting, HMWSSB hydraulic testing, GVMC/VPA port security & coastal curing, BARC Class-A clearance, TS/AP GST & Class-I Contractor Registration).
 8. bidStrategyRecommendation: Concrete 2-sentence commercial bidding advice including quote margin discipline and JV/consortium guidance if above ₹25 Cr.`;
 
-  const response = await ai.models.generateContent({
-    model: MODEL_NAME,
+  const { response, model: modelUsed } = await generateWithFallback(ai, {
     contents: prompt,
     config: {
       systemInstruction:
@@ -164,7 +163,7 @@ Produce a precise, executive-ready JSON pre-bid evaluation containing:
   return {
     tenderId: tender.id,
     analyzedAt: new Date().toISOString(),
-    modelUsed: 'Gemini 4 Flash',
+    modelUsed,
     stateAndTechnicalFitScore: Math.max(
       0,
       Math.min(100, Math.round(parsed.stateAndTechnicalFitScore ?? tender.matchScore))

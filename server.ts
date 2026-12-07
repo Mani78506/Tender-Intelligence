@@ -2,10 +2,22 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { fetchLiveOrCachedTenders } from './server/scraper.ts';
+import { timingSafeEqual } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
+
+let liveGzipCache: { key: string; body: Buffer } | null = null;
+import { IREPS_DIVISIONS, ManualTenderError, addManualIrepsTender, autoRefreshMinutes, fetchLiveOrCachedTenders, getFeedMeta, removeManualTender, startAutoRefresh, triggerRefresh } from './server/scraper.ts';
+
+// Portal dates without an explicit offset (e.g. CPPP "17-Dec-2026 03:00 PM") are IST.
+// Render/containers default to UTC, which would shift closing times by 5.5 hours.
+process.env.TZ ||= 'Asia/Kolkata';
 import { analyzeTenderWithGemini } from './server/gemini.ts';
 import { EMPANELED_VENDORS } from './server/data/vendors.ts';
 import type { RfqDispatchRecord, Tender, TenderAIAnalysis } from './src/types/tender.ts';
+import { extractDocument, ExtractionError } from './server/docExtract.ts';
+import { cancelAssistedSync, getAssistedStatus, startAssistedSync } from './server/irepsAssisted.ts';
+import { getNitDetails } from './server/nitFetch.ts';
+import type { ExtractRequestBody } from './src/types/documents.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -21,7 +33,9 @@ async function startServer() {
   const app = express();
 
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '1mb' }));
+  // Default 1 MB JSON limit; document upload route below parses its own larger body.
+  const smallJson = express.json({ limit: '1mb' });
+  app.use((req, res, next) => (req.path === '/api/documents/extract' ? next() : smallJson(req, res, next)));
 
   // Basic security headers compatible with iframe preview
   app.use((_req, res, next) => {
@@ -31,10 +45,115 @@ async function startServer() {
   });
 
   // 1. Real-time Government Tender Listings (TS eProc, AP eProc, CPPP)
+  // Lightweight feed status for client polling (no tender payload)
+  app.get('/api/tenders/status', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(getFeedMeta());
+  });
+
+  // External refresh trigger for Render Cron Jobs / uptime pingers (also keeps free instances awake).
+  // Requires REFRESH_TOKEN; pass it as ?token=… or "Authorization: Bearer …".
+  app.all('/api/tenders/refresh', async (req, res) => {
+    const expected = process.env.REFRESH_TOKEN?.trim();
+    if (!expected) {
+      res.status(404).json({ error: 'External refresh is not enabled (set REFRESH_TOKEN).' });
+      return;
+    }
+    const given = String(req.query.token ?? '') || String(req.headers.authorization ?? '').replace(/^Bearer\s+/i, '');
+    const a = Buffer.from(given);
+    const b = Buffer.from(expected);
+    if (a.length !== b.length || !timingSafeEqual(a, b)) {
+      res.status(401).json({ error: 'Invalid refresh token.' });
+      return;
+    }
+    // Ignore triggers that arrive while a recent sync is still fresh (pingers may call every few minutes)
+    const minAgeMinutes = Math.max(5, Math.min(autoRefreshMinutes() || 15, 15) - 1);
+    const result = await triggerRefresh(minAgeMinutes * 60_000);
+    res.json(result);
+  });
+
+  // IREPS: search is CAPTCHA + OTP gated, so estimators add the railway tenders they pursue
+  app.get('/api/ireps/divisions', (_req, res) => {
+    res.json(Object.entries(IREPS_DIVISIONS).map(([code, d]) => ({ code, label: `${d.zone} · ${d.division}`, state: d.state })));
+  });
+
+  app.post('/api/tenders/manual', async (req, res) => {
+    try {
+      const tender = await addManualIrepsTender(req.body ?? {});
+      res.status(201).json({ tender });
+    } catch (error) {
+      if (error instanceof ManualTenderError) {
+        res.status(400).json({ error: error.message });
+        return;
+      }
+      console.error('Error in POST /api/tenders/manual:', error);
+      res.status(500).json({ error: 'Could not save the tender.' });
+    }
+  });
+
+  app.delete('/api/tenders/manual/:id', async (req, res) => {
+    const id = String(req.params.id ?? '');
+    if (!/^ireps-[a-z0-9]{1,80}$/.test(id)) {
+      res.status(400).json({ error: 'Invalid tender id.' });
+      return;
+    }
+    res.status((await removeManualTender(id)) ? 204 : 404).end();
+  });
+
+  // Assisted IREPS sync: user logs in (CAPTCHA + OTP) in a visible browser; we import the result tables they open
+  app.post('/api/ireps/assisted-sync', (req, res) => {
+    const st = startAssistedSync(Number(req.body?.timeoutSec) || 120);
+    res.status(st.errorCode === 'NO_DISPLAY' ? 409 : st.errorCode === 'BUSY' ? 409 : 202).json(st);
+  });
+  app.get('/api/ireps/assisted-sync', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(getAssistedStatus());
+  });
+  app.post('/api/ireps/assisted-sync/cancel', async (_req, res) => {
+    res.json(await cancelAssistedSync());
+  });
+
+  // NIT reader: PQ parameters (minimum quantities, similar work, turnover, bid-capacity formula…) for one tender
+  app.get('/api/tenders/:id/nit', async (req, res) => {
+    const id = String(req.params.id ?? '');
+    if (!/^[\w.-]{1,120}$/.test(id)) {
+      res.status(400).json({ error: 'Invalid tender id.' });
+      return;
+    }
+    try {
+      const feed = await fetchLiveOrCachedTenders(false);
+      const tender = feed.tenders.find((t) => t.id === id);
+      if (!tender) {
+        res.status(404).json({ error: 'Tender not found in the active feed.' });
+        return;
+      }
+      res.json(await getNitDetails(tender, req.query.refresh === '1'));
+    } catch (error) {
+      console.error('Error in /api/tenders/:id/nit:', error);
+      res.status(500).json({ error: 'Could not read the NIT for this tender.' });
+    }
+  });
+
+  // Health check for Render
+  app.get('/healthz', (_req, res) => {
+    const feed = getFeedMeta();
+    res.json({ ok: true, tenders: feed.count, lastSuccessAt: feed.lastSuccessAt, refreshing: feed.refreshing });
+  });
+
   app.get('/api/tenders/live', async (req, res) => {
     try {
       const forceRefresh = req.query.refresh === 'true';
       const payload = await fetchLiveOrCachedTenders(forceRefresh);
+      // ~3,500 tenders ≈ 4.7 MB JSON → ~0.3 MB gzipped. Cache the gzipped body per feed version/minute.
+      if (/\bgzip\b/.test(String(req.headers['accept-encoding'] ?? ''))) {
+        const key = `${payload.feed?.version}:${payload.refreshing}:${Math.floor(Date.now() / 60_000)}`;
+        if (liveGzipCache?.key !== key) liveGzipCache = { key, body: gzipSync(JSON.stringify(payload), { level: 6 }) };
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Vary', 'Accept-Encoding');
+        res.send(liveGzipCache.body);
+        return;
+      }
       res.json(payload);
     } catch (error) {
       console.error('Error in /api/tenders/live:', error);
@@ -202,6 +321,27 @@ async function startServer() {
     }
   });
 
+  // Company document upload → automatic extraction of certificates, quantities and turnover
+  app.post('/api/documents/extract', express.json({ limit: '20mb' }), async (req, res) => {
+    const body = req.body as Partial<ExtractRequestBody> | undefined;
+    if (!body || typeof body.data !== 'string' || typeof body.mimeType !== 'string' || typeof body.fileName !== 'string') {
+      res.status(400).json({ error: 'fileName, mimeType and base64 data are required.' });
+      return;
+    }
+    try {
+      const buf = Buffer.from(body.data, 'base64');
+      const result = await extractDocument(buf, body.mimeType);
+      res.json(result);
+    } catch (error) {
+      if (error instanceof ExtractionError) {
+        res.status(error.status).json({ error: error.message, code: error.code });
+        return;
+      }
+      console.error('Error in /api/documents/extract:', error);
+      res.status(500).json({ error: 'Document extraction failed. Please retry.', code: 'AI_FAILED' });
+    }
+  });
+
   app.get('/api/rfq/history', (_req, res) => {
     res.json({ history: rfqDispatchHistory });
   });
@@ -224,6 +364,8 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`PCMR Tender Intelligence server listening on http://0.0.0.0:${PORT}`);
+    // Background portal scraping on a schedule (AUTO_REFRESH_MINUTES, default 15; 0 = off)
+    void startAutoRefresh().catch((err) => console.error('[feed] Scheduler failed to start:', err));
   });
 }
 

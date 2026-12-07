@@ -1,0 +1,40 @@
+# Render Blueprint — PCMR Tender Intelligence
+#
+# Automatic portal scraping runs INSIDE the web service every AUTO_REFRESH_MINUTES (default 15),
+# so the instance must stay running:
+#
+#  • Starter (paid) plan — recommended. Always on, so the built-in scheduler runs 24/7, and the
+#    persistent disk below keeps the tender snapshot + "new tender" history across deploys/restarts.
+#
+#  • Free plan — the service sleeps after ~15 min without traffic, which pauses scraping, and the
+#    disk is not available (delete the `disk:` block and DATA_DIR). To keep it awake and syncing,
+#    point a free external pinger (e.g. cron-job.org / UptimeRobot) every 10 minutes at:
+#        https://<your-service>.onrender.com/api/tenders/refresh?token=<REFRESH_TOKEN>
+#    The endpoint only starts a scrape when the last one is older than ~14 min, so frequent pings
+#    never overload the government portals.
+services:
+  - type: web
+    name: pcmr-tender-intelligence
+    runtime: docker
+    # Starter (512 MB) runs it: measured peak ≈ 480 MB during a sync (Node + Chromium). If Render's
+    # Events tab ever shows "out of memory" restarts, switch to Standard (2 GB) and set MAX_BROWSERS=2.
+    plan: starter
+    region: singapore # closest Render region to Indian NIC portals
+    healthCheckPath: /healthz
+    envVars:
+      - key: GEMINI_API_KEY # AI analysis + reading scanned certificates
+        sync: false
+      - key: AUTO_REFRESH_MINUTES # 0 disables the scheduler (on-demand sync only)
+        value: "15"
+      - key: MAX_BROWSERS # Chromium instances at once; raise to 2 on Standard (2 GB) for faster NIT readings during a sync
+        value: "1"
+      - key: TZ # portal dates are IST
+        value: Asia/Kolkata
+      - key: DATA_DIR
+        value: /var/data
+      - key: REFRESH_TOKEN # secret for /api/tenders/refresh (external pinger / Render cron)
+        generateValue: true
+    disk:
+      name: tender-data
+      mountPath: /var/data
+      sizeGB: 1

@@ -1,4 +1,4 @@
-export type Jurisdiction = 'TS' | 'AP' | 'CENTRAL';
+export type Jurisdiction = 'TS' | 'AP' | 'CENTRAL' | 'IREPS';
 
 export type EligibilityStatus =
   | 'DIRECT_ELIGIBLE'
@@ -11,20 +11,24 @@ export type TenderCategory =
   | 'Drains & Roads'
   | 'Buildings & Interiors';
 
-export type StateScopeFilter = 'ALL' | 'TS' | 'AP' | 'CENTRAL';
+export type StateScopeFilter = 'ALL' | 'TS' | 'AP' | 'CENTRAL' | 'IREPS';
 
 export type WorkspaceTab =
   | 'PREFERRED'
   | 'TS'
   | 'AP'
   | 'CENTRAL'
+  | 'IREPS'
   | 'ALL';
 
 export type SidebarView =
   | 'INTELLIGENCE'
   | 'SHORTLIST'
   | 'VENDORS'
-  | 'RFQ_LOG';
+  | 'RFQ_LOG'
+  | 'PREFERRED_TENDERS' | 'CLOSING_TENDERS' | 'NEW_TENDERS'
+  | 'PQ_CHECK' | 'BID_TRACKER' | 'QUOTE_COMPARISON'
+  | 'CERTIFICATES' | 'QUANTITIES' | 'FINANCIALS';
 
 export type SyncMode = 'live_grounded' | 'live' | 'cached';
 
@@ -63,7 +67,22 @@ export interface Tender {
   bidSystem: 'Two-Cover eProcurement' | 'Single-Stage Two-Bid' | 'EPC Turnkey';
   scopeSummary: string;
   keyMaterials: string[];
-  sourceMode: 'live_grounded' | 'live_html' | 'cached';
+  /** 'manual' = entered by an estimator from a portal that cannot be scraped (e.g. IREPS: CAPTCHA + OTP login). */
+  sourceMode: 'live_grounded' | 'live_html' | 'cached' | 'manual' | 'ireps_session';
+  /** NIC eProcurement internal ids (TS / AP) used to open the tender's detail page and documents. */
+  portalRefs?: { indentId: string; category: string; procurementId: string };
+  /** Railway zone / division for IREPS tenders, e.g. "SCR · Secunderabad". */
+  railwayDivision?: string;
+  /* ---- Feed tracking (added by the server's auto-refresh store) ---- */
+  /** Set when the portal failed in the latest sync and this row was kept from an earlier one. */
+  staleSince?: string;
+  firstSeenAt?: string;
+  /** First appeared within the last 24 h (after tracking started). */
+  isNew?: boolean;
+  previousClosingDate?: string;
+  closingDateChangedAt?: string;
+  /** Closing date changed (corrigendum) within the last 7 days. */
+  dateRevised?: boolean;
 }
 
 export interface PortalSyncStatus {
@@ -74,10 +93,24 @@ export interface PortalSyncStatus {
   fetchedCount: number;
   note: string;
   checkedAt: string;
+  /** False when the portal answered but not every search page could be read (rows missing this run). */
+  complete?: boolean;
+}
+
+export interface FeedMeta {
+  /** Increments whenever the tender list changes — cheap change detection for clients. */
+  version: number;
+  lastSuccessAt: string | null;
+  nextSyncAt: string | null;
+  autoRefreshMinutes: number;
+  refreshing: boolean;
+  count: number;
+  lastChange: { at: string; added: number; removed: number; dateRevised: number } | null;
 }
 
 export interface LiveTendersResponse {
   refreshing?: boolean;
+  feed?: FeedMeta;
   syncMode: SyncMode;
   syncLabel: string;
   lastSyncedAt: string;
@@ -156,3 +189,9 @@ export interface RfqDispatchRecord {
   dispatchedAt: string;
   status: 'Dispatched' | 'Awaiting Quotes';
 }
+
+/** Tabs of the "Analyze" slide-over drawer. */
+export type DrawerTab = 'PQ' | 'AI_SUMMARY' | 'VENDOR_RFQ';
+
+/** Tender value band filter (₹ crore). */
+export type ValueBand = 'ALL' | 'UPTO_1' | 'B1_10' | 'B10_50' | 'ABOVE_50' | 'NA';
