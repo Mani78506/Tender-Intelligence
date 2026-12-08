@@ -777,8 +777,14 @@ async function enrichStateDetails(page: Page, tenders: Tender[], jurisdiction: J
   return verified;
 }
 
+/** Search pages fetched in parallel per portal. 1 = gentle (default); raise only if the portals tolerate it. */
+function searchConcurrency(): number {
+  const v = Number(process.env.SEARCH_CONCURRENCY);
+  return Number.isFinite(v) && v >= 1 ? Math.min(Math.floor(v), 4) : 1;
+}
+
 async function fetchStateActiveList(page: Page, portal: PortalDefinition): Promise<{ tenders: Tender[]; note: string; complete: boolean }> {
-  const result = await page.evaluate(async () => {
+  const result = await page.evaluate(async ({ concurrency }) => {
     // tsx/esbuild wraps named inner functions in __name(); define it inside the page so they work there
     (globalThis as unknown as { __name: (f: unknown) => unknown }).__name ??= (f: unknown) => f;
     const form = document.forms.namedItem('loginForm');
@@ -794,7 +800,8 @@ async function fetchStateActiveList(page: Page, portal: PortalDefinition): Promi
     const headers = [...doc.querySelectorAll('table th')].map((th) => (th.textContent || '').replace(/\s+/g, ' ').trim()).filter(Boolean);
     const params = new URLSearchParams(new FormData(searchForm) as unknown as Record<string, string>);
     params.delete('CSRFToken');
-    const deadline = Date.now() + 45000;
+    // One page at a time by default: portal firewalls can drop a cloud server that sends parallel requests
+    const deadline = Date.now() + 60000;
     const PAGE = 100;
     const fetchPage = async (start: number) => {
       const remaining = deadline - Date.now();
@@ -823,7 +830,7 @@ async function fetchStateActiveList(page: Page, portal: PortalDefinition): Promi
     let complete = false;
     let error = '';
     try {
-      // Page 1 tells us the total; the rest are fetched 4 at a time (≈4× faster from a far-away region)
+      // Page 1 tells us the total; the rest follow `concurrency` at a time (SEARCH_CONCURRENCY, default 1)
       const first = await fetchPage(0);
       total = first.total;
       const pages: string[][][] = [first.batch];
@@ -838,7 +845,7 @@ async function fetchStateActiveList(page: Page, portal: PortalDefinition): Promi
           catch (e) { failed = e instanceof Error ? e.message : 'Page request failed'; }
         }
       };
-      if (first.batch.length >= PAGE) await Promise.all(Array.from({ length: Math.min(4, starts.length) }, worker));
+      if (first.batch.length >= PAGE) await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, starts.length)) }, worker));
       const seen = new Set<string>();
       const signatures = new Set<string>();
       for (const batch of pages) {
@@ -857,7 +864,7 @@ async function fetchStateActiveList(page: Page, portal: PortalDefinition): Promi
       complete = !failed && (total === 0 || rows.length >= total || first.batch.length < PAGE);
     } catch (e) { error = e instanceof Error ? e.message : 'Page request failed'; }
     return { rows, total, complete, error, headers };
-  });
+  }, { concurrency: searchConcurrency() });
   if (!result.rows.length) throw new Error(result.error || 'No rows returned by active search');
   const escape = (v: string) => String(v || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   const parsePortalDate = (value: string) => {
@@ -1218,7 +1225,7 @@ export async function startAutoRefresh(): Promise<void> {
     const f = state.consecutiveFailures;
     // A state portal (TS / AP) missed this run while the other worked → try again sooner
     const statePortalDown = state.response?.portals.some((p) => (p.jurisdiction === 'TS' || p.jurisdiction === 'AP') && p.status !== 'live');
-    if (f === 0 && statePortalDown) return Math.min(5 * 60_000, base);
+    if (f === 0 && statePortalDown) return Math.min(10 * 60_000, base);
     if (f === 0) return base + (Math.random() - 0.5) * 0.2 * base; // ±10% jitter
     if (f === 1) return Math.min(5 * 60_000, base); // quick retry after a transient failure
     return Math.min(base * 2 ** (f - 1), 60 * 60_000); // back off when portals keep failing
