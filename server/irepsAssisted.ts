@@ -11,7 +11,8 @@
  */
 import { chromium, type Browser, type Page } from 'playwright';
 import type { Tender } from '../src/types/tender.ts';
-import { buildIrepsTender, upsertIrepsTenders } from './scraper.ts';
+import { buildIrepsTenderAnywhere, recordPortalSync, upsertIrepsTenders } from './scraper.ts';
+import { pushToLive } from './relayMirror.ts';
 
 export type AssistedState = 'idle' | 'starting' | 'waiting_login' | 'capturing' | 'saving' | 'done' | 'error' | 'cancelled';
 
@@ -162,20 +163,16 @@ export function mapTables(tables: RawTable[]): CaptureResult {
         skipped++;
         continue;
       }
-      const divisionCode = matchDivision(`${C.zone >= 0 ? cells[C.zone] : ''} ${cells.join(' ')}`);
-      if (!divisionCode) {
-        skipped++;
-        continue;
-      }
+      // All of India: every open tender is kept; its state comes from the zone / division / department text
       tenders.push(
-        buildIrepsTender(
+        buildIrepsTenderAnywhere(
           {
             tenderNumber,
             title,
-            divisionCode,
             valueCr: C.value >= 0 ? parseIrepsValueCr(cells[C.value] || '') : null,
             closingMs,
             department: C.zone >= 0 ? cells[C.zone] : undefined,
+            locationText: C.zone >= 0 ? cells[C.zone] : '',
           },
           'ireps_session'
         )
@@ -272,6 +269,10 @@ async function run(id: string, loginTimeoutMs: number) {
 
     status = { ...status, state: 'saving', message: 'Saving tenders…' };
     const result = await upsertIrepsTenders([...found.values()]);
+    await recordPortalSync('IREPS', found.size, true, 'local');
+    const mirror = await pushToLive('IREPS');
+    const sent = mirror.results.find((r) => r.key === 'IREPS');
+    const relay = mirror.configured && sent ? (sent.ok ? `Sent to ${mirror.target}: ${sent.message}.` : `Not sent to the live site: ${sent.message}`) : undefined;
     status = {
       ...status,
       state: 'done',
@@ -280,7 +281,7 @@ async function run(id: string, loginTimeoutMs: number) {
       added: result.added,
       updated: result.updated,
       tenders: result.tenders,
-      message: `Imported ${result.added} new and refreshed ${result.updated} IREPS tender(s) from your session.${skipped ? ` ${skipped} row(s) skipped (outside TS/AP, closed or incomplete).` : ''}`,
+      message: `Imported ${result.added} new and refreshed ${result.updated} IREPS tender(s) from your session.${skipped ? ` ${skipped} row(s) skipped (outside TS/AP, closed or incomplete).` : ''}${relay ? ` ${relay}` : ''}`,
     };
     console.log(`[ireps] assisted sync ${id}: +${result.added} new, ${result.updated} updated, ${skipped} skipped`);
   } catch (err) {
@@ -297,7 +298,7 @@ export function startAssistedSync(loginTimeoutSec = 120): AssistedStatus {
   if (!hasDisplay() && !TEST_HEADLESS) {
     status = {
       id: null, state: 'error', errorCode: 'NO_DISPLAY', startedAt: null, loginDeadline: null, captured: 0, skipped: 0,
-      message: 'Assisted sync opens a browser window on the computer running the server, and this server has no screen (e.g. Render). Run the app on your PC with "npm run dev" to use it, or add tenders manually.',
+      message: 'IREPS needs you to log in with CAPTCHA + OTP in a browser window, which only works on your laptop: open the app there (npm run dev → http://localhost:3000) and click "Sync via IREPS Login". With RELAY_URL set on the laptop, the tenders appear here automatically.',
     };
     return status;
   }

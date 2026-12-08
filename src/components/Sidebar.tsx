@@ -9,6 +9,9 @@ import {
   ChevronsRight,
   Folder,
   FolderOpen,
+  KeyRound,
+  LogOut,
+  RotateCw,
   HardHat,
   IndianRupee,
   LayoutList,
@@ -39,6 +42,14 @@ interface Props {
   onCloseMobile: () => void;
   collapsed: boolean;
   onToggleCollapsed: () => void;
+  /** Signed-in admin: shows the Admin folder (Sync Center). */
+  isAdmin: boolean;
+  /** Local server without ADMIN_PASSWORD: admin without signing in. */
+  adminDevMode: boolean;
+  /** Daily portals due for a sync (Sync Center badge). */
+  syncDueCount: number;
+  onAdminSignIn: () => void;
+  onAdminSignOut: () => void;
 }
 
 type NavItem = { id: SidebarView; label: string; icon: ComponentType<{ className?: string }>; count?: number; tone?: 'live' | 'warn' | 'new' };
@@ -47,8 +58,9 @@ type NavGroup = { id: string; name: string; items: NavItem[] };
 export function Sidebar({
   activeView, onSelectView, totalTendersCount, preferredCount, closingCount, newCount, shortlistedCount, vendorsCount, rfqCount,
   certificateCount, annualTurnover, mobileOpen, onCloseMobile, collapsed, onToggleCollapsed,
+  isAdmin, adminDevMode, syncDueCount, onAdminSignIn, onAdminSignOut,
 }: Props) {
-  const [open, setOpen] = useState<Record<string, boolean>>({ tender: true });
+  const [open, setOpen] = useState<Record<string, boolean>>({ tender: true, admin: true });
 
   const groups: NavGroup[] = [
     {
@@ -80,6 +92,9 @@ export function Sidebar({
         { id: 'FINANCIALS', label: 'Financials & Ongoing Works', icon: IndianRupee },
       ],
     },
+    ...(isAdmin
+      ? [{ id: 'admin', name: 'Admin', items: [{ id: 'SYNC_CENTER' as SidebarView, label: 'Sync Center', icon: RotateCw, count: syncDueCount, tone: 'warn' as const }] }]
+      : []),
   ];
 
   const turnoverNum = Number(annualTurnover);
@@ -153,6 +168,17 @@ export function Sidebar({
           </div>
         ))}
       </nav>
+      {!adminDevMode && (
+        <button
+          type="button"
+          onClick={isAdmin ? onAdminSignOut : onAdminSignIn}
+          aria-label={isAdmin ? 'Sign out of admin' : 'Admin sign in'}
+          className="group relative mx-auto mb-1.5 grid h-8 w-8 place-items-center rounded-md text-slate-500 hover:bg-slate-800/70 hover:text-white"
+        >
+          {isAdmin ? <LogOut className="h-3.5 w-3.5" /> : <KeyRound className="h-3.5 w-3.5" />}
+          <Tip>{isAdmin ? 'Signed in as admin · Sign out' : 'Admin sign in'}</Tip>
+        </button>
+      )}
       <button
         type="button"
         onClick={openFinancials}
@@ -241,6 +267,24 @@ export function Sidebar({
         })}
       </nav>
 
+      {!adminDevMode && (
+        <div className="mx-2 mb-1.5 flex items-center justify-between gap-2 px-2 text-[11px]">
+          {isAdmin ? (
+            <>
+              <span className="inline-flex items-center gap-1.5 text-slate-300">
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" /> Admin
+              </span>
+              <button type="button" onClick={onAdminSignOut} className="inline-flex items-center gap-1 text-slate-500 hover:text-white">
+                <LogOut className="h-3 w-3" /> Sign out
+              </button>
+            </>
+          ) : (
+            <button type="button" onClick={onAdminSignIn} className="inline-flex items-center gap-1.5 text-slate-500 hover:text-white">
+              <KeyRound className="h-3 w-3" /> Admin sign in
+            </button>
+          )}
+        </div>
+      )}
       <button
         type="button"
         onClick={openFinancials}

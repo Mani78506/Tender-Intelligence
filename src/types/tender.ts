@@ -32,7 +32,8 @@ export type SidebarView =
   | 'RFQ_LOG'
   | 'PREFERRED_TENDERS' | 'CLOSING_TENDERS' | 'NEW_TENDERS'
   | 'PQ_CHECK' | 'BID_TRACKER' | 'QUOTE_COMPARISON'
-  | 'CERTIFICATES' | 'QUANTITIES' | 'FINANCIALS';
+  | 'CERTIFICATES' | 'QUANTITIES' | 'FINANCIALS'
+  | 'SYNC_CENTER';
 
 export type SyncMode = 'live_grounded' | 'live' | 'cached';
 

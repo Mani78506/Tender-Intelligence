@@ -48,6 +48,8 @@ interface TenderTableProps {
   onApplyUpdate: () => void;
   /** IREPS filter active → show railway tools + guidance. */
   irepsMode: boolean;
+  /** Admin: may sync IREPS and add entries. Clients only browse. */
+  canManage: boolean;
   onAddIreps: () => void;
   assisted: AssistedStatus | null;
   onAssistedSync: () => void;
@@ -69,7 +71,7 @@ const TH = 'sticky top-0 z-10 bg-slate-50 py-2 px-3 text-[10.5px] font-semibold 
 
 export function TenderTable({
   title, totalCount, tenders, loading, sortBy, onSortChange, isSearching, onExportCsv, shortlistedIds, onToggleShortlist,
-  onOpenTender, selectedTenderId, hasActiveFilters, onResetFilters, highlight, resultKey, pendingUpdate, onApplyUpdate, irepsMode, onAddIreps, assisted, onAssistedSync, onAssistedCancel, onAssistedDismiss,
+  onOpenTender, selectedTenderId, hasActiveFilters, onResetFilters, highlight, resultKey, pendingUpdate, onApplyUpdate, irepsMode, canManage, onAddIreps, assisted, onAssistedSync, onAssistedCancel, onAssistedDismiss,
 }: TenderTableProps) {
   // Incremental rendering: only PAGE rows at first, more as the sentinel scrolls into view.
   const [limit, setLimit] = useState(PAGE);
@@ -112,17 +114,17 @@ export function TenderTable({
           )}
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
-          {irepsMode && (
+          {irepsMode && canManage && (
             <>
               <button
                 type="button"
                 onClick={onAssistedSync}
                 disabled={isAssistedActive(assisted)}
-                title="Opens IREPS in a browser window — you log in (CAPTCHA + OTP) and open Search E-Tenders; visible tenders import automatically"
+                title="Log in to IREPS here (CAPTCHA + OTP on your phone); every railway tender in India is then collected automatically"
                 className="inline-flex h-7 items-center gap-1 rounded-md bg-indigo-600 px-2.5 text-[12px] font-semibold text-white hover:bg-indigo-700 disabled:opacity-60"
               >
                 {isAssistedActive(assisted) ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <LogIn className="h-3.5 w-3.5" />}
-                Sync via IREPS Login
+                Sync IREPS
               </button>
               <button
                 type="button"
@@ -215,22 +217,29 @@ export function TenderTable({
                   <span className="mx-auto grid h-10 w-10 place-items-center rounded-lg bg-indigo-50 text-indigo-600">
                     <TrainFront className="h-5 w-5" />
                   </span>
-                  <div className="mt-3 text-[14px] font-semibold text-slate-900">No IREPS tenders in the register yet</div>
-                  <p className="mx-auto mt-1 max-w-md text-[12.5px] leading-relaxed text-slate-500">
-                    IREPS (ireps.gov.in) only shows tenders after a guest login with CAPTCHA and mobile OTP, so railway tenders can’t be scraped automatically.
-                    Find works tenders for South Central Railway or Waltair on IREPS, then add them here — PQ (Railway GCC rules), AI summary and vendor RFQ work as usual.
-                  </p>
-                  <div className="mt-4 flex items-center justify-center gap-2">
-                    <a href="https://www.ireps.gov.in/epsn/anonymSearch.do" target="_blank" rel="noopener noreferrer" className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-200 bg-white px-3 text-[12.5px] font-medium text-slate-700 hover:bg-slate-50">
-                      Open IREPS search <ExternalLink className="h-3 w-3" />
-                    </a>
-                    <button type="button" onClick={onAssistedSync} disabled={isAssistedActive(assisted)} className="inline-flex h-8 items-center gap-1 rounded-md bg-indigo-600 px-3 text-[12.5px] font-semibold text-white hover:bg-indigo-700 disabled:opacity-60">
-                      <LogIn className="h-3.5 w-3.5" /> Sync via IREPS Login
-                    </button>
-                    <button type="button" onClick={onAddIreps} className="inline-flex h-8 items-center gap-1 rounded-md border border-indigo-200 bg-white px-3 text-[12.5px] font-semibold text-indigo-700 hover:bg-indigo-50">
-                      <Plus className="h-3.5 w-3.5" /> Add IREPS tender
-                    </button>
-                  </div>
+                  <div className="mt-3 text-[14px] font-semibold text-slate-900">No railway tenders yet</div>
+                  {canManage ? (
+                    <>
+                      <p className="mx-auto mt-1 max-w-md text-[12.5px] leading-relaxed text-slate-500">
+                        IREPS shows tenders only after a login with CAPTCHA and an OTP to your phone. Sync once and every open railway tender in India is collected; clients then see them here.
+                      </p>
+                      <div className="mt-4 flex items-center justify-center gap-2">
+                        <button type="button" onClick={onAssistedSync} className="inline-flex h-8 items-center gap-1 rounded-md bg-indigo-600 px-3 text-[12.5px] font-semibold text-white hover:bg-indigo-700">
+                          <LogIn className="h-3.5 w-3.5" /> Sync IREPS
+                        </button>
+                        <button type="button" onClick={onAddIreps} className="inline-flex h-8 items-center gap-1 rounded-md border border-indigo-200 bg-white px-3 text-[12.5px] font-semibold text-indigo-700 hover:bg-indigo-50">
+                          <Plus className="h-3.5 w-3.5" /> Add one tender
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <p className="mx-auto mt-1 max-w-md text-[12.5px] leading-relaxed text-slate-500">
+                      Indian Railways tenders from every zone appear here after the PCMR team&apos;s daily update.{' '}
+                      <a href="https://www.ireps.gov.in/" target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-0.5 font-medium text-indigo-600 hover:underline">
+                        IREPS <ExternalLink className="h-3 w-3" />
+                      </a>
+                    </p>
+                  )}
                 </td>
               </tr>
             ) : tenders.length === 0 ? (

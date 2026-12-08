@@ -42,6 +42,8 @@ services:
         sync: false
       - key: PORTAL_PROXY_FOR # portals sent through the proxy (comma list: TS, AP, CENTRAL, IREPS or ALL)
         value: AP
+      - key: ADMIN_PASSWORD # admin sign-in for the Sync Center (clients browse without signing in)
+        sync: false
       - key: REFRESH_TOKEN # secret for /api/tenders/refresh (external pinger / Render cron)
         generateValue: true
     disk:

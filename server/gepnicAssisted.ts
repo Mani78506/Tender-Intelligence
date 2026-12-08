@@ -1,22 +1,26 @@
 /**
- * Assisted sync for CAPTCHA-protected NIC GePNIC portals (CPPP, etenders.gov.in, most states).
+ * Portal sync for CAPTCHA-protected NIC GePNIC portals (CPPP, etenders.gov.in, most states).
  *
- * Opens the portal's Active Tenders page in a VISIBLE browser. A person types the CAPTCHA and
- * presses Search — nothing solves or bypasses the CAPTCHA. The portal's own page then pages
- * through results with that same search (offset/limit); this module does exactly the same thing
- * from inside the page, collecting every page. When the portal ends the search session
- * ("Time Exceed"), the person types the next CAPTCHA in the portal's popup and collection resumes.
+ * The server opens the portal's Active Tenders page in a headless browser and shows the portal's own
+ * CAPTCHA picture inside our app. A person (admin or client) types what they see; the server enters it
+ * on the portal and presses Search. Nothing solves or guesses the CAPTCHA — a person always answers it.
  *
- * Needs a screen (the app running on a PC). Results can be relayed to the hosted app.
+ * After that the server collects everything automatically, the way it scrapes TS / AP: it picks the
+ * largest "Items Per Page" and clicks the portal's own "next page" arrow until the last page, recording
+ * every tender list the portal loads. If the portal asks for the CAPTCHA again mid-way ("Time Exceed"),
+ * the new picture appears in the app and collection continues once it is answered.
+ *
+ * No screen needed, so it also runs on a cloud host (when the portal accepts that host's network).
  */
-import { chromium, type Browser, type Page, type Request } from 'playwright';
+import { chromium, type Browser, type Page } from 'playwright';
 import type { Tender } from '../src/types/tender.ts';
+import { acquireBrowserSlot } from './browser.ts';
 import { GEPNIC_PORTALS, gepnicPortal, type GepnicPortal } from './gepnicPortals.ts';
 import { mapGepnicRow, type RawGepnicRow } from './gepnicMap.ts';
-import { hasDisplay } from './irepsAssisted.ts';
 import { replacePortalTenders } from './scraper.ts';
+import { pushToLive } from './relayMirror.ts';
 
-export type PortalSyncState = 'idle' | 'starting' | 'waiting_captcha' | 'collecting' | 'saving' | 'done' | 'error' | 'cancelled';
+export type PortalSyncState = 'idle' | 'starting' | 'waiting_captcha' | 'checking_captcha' | 'collecting' | 'saving' | 'done' | 'error' | 'cancelled';
 
 export interface PortalSyncStatus {
   portalCode: string | null;
@@ -24,6 +28,8 @@ export interface PortalSyncStatus {
   state: PortalSyncState;
   message: string;
   startedAt: string | null;
+  /** The portal's CAPTCHA picture (data: URL) while waiting for a person to type it. */
+  captchaImage?: string | null;
   /** Portal's reported number of active tenders (after the first search). */
   total: number | null;
   /** Open tenders collected so far. */
@@ -34,81 +40,40 @@ export interface PortalSyncStatus {
   removed?: number;
   complete?: boolean;
   relay?: string;
-  errorCode?: 'NO_DISPLAY' | 'BUSY' | 'UNKNOWN_PORTAL' | 'NO_SEARCH' | 'BROWSER' | 'CANCELLED';
+  errorCode?: 'BUSY' | 'UNKNOWN_PORTAL' | 'NO_SEARCH' | 'NO_CAPTCHA' | 'BROWSER' | 'CANCELLED';
 }
 
-const TEST_HEADLESS = process.env.GEPNIC_ASSIST_HEADLESS === '1';
 /** Test hook: serve the portal from a local fixture instead of the real site. */
 const TEST_BASE = process.env.GEPNIC_ASSIST_BASE?.trim();
-const FIRST_SEARCH_MS = 6 * 60_000; // time allowed for the first CAPTCHA + Search
-const RECAPTCHA_MS = 4 * 60_000; // time allowed to answer a "Time Exceed" CAPTCHA popup
+const ANSWER_WAIT_MS = 6 * 60_000; // how long a CAPTCHA picture waits for someone to type it
 const HARD_LIMIT_MS = 45 * 60_000;
-const PAGE_SIZE = 100;
 const PAGE_GAP_MS = 350; // be gentle with the portal
 const LIST_PATH = /\/activesearch\/active-tender-list(\?|$)/;
-/** Headers the browser sets itself (fetch() cannot set them, so they are not replayed). */
-const SKIP_HEADERS = /^(host|cookie|user-agent|referer|origin|content-length|accept-encoding|connection|sec-|priority)/i;
 
 let status: PortalSyncStatus = { portalCode: null, portalName: null, state: 'idle', message: '', startedAt: null, total: null, collected: 0, pages: 0 };
 let browser: Browser | null = null;
 let cancelRequested = false;
+/** What the person sent from the app: an answer to the current picture, or a request for a new picture. */
+let inbox: { answer?: string; refresh?: boolean } | null = null;
 
 export const getPortalSyncStatus = (): PortalSyncStatus => status;
-export const listGepnicPortals = () => GEPNIC_PORTALS.map(({ code, name, base, jurisdiction, state, hint }) => ({ code, name, base, jurisdiction, state, hint }));
+export const listGepnicPortals = () => GEPNIC_PORTALS.map(({ code, name, base, jurisdiction, state, hint, maintenance }) => ({ code, name, base, jurisdiction, state, hint, maintenance: !!maintenance }));
 
-interface SearchTemplate {
-  url: string;
-  headers: Record<string, string>;
-  body: Record<string, unknown>;
-  capturedAt: number;
-  /** Rows the portal returned for the person's own search (page they were on). */
-  rows?: RawGepnicRow[];
+export function submitPortalCaptcha(answer: string): PortalSyncStatus {
+  const a = String(answer ?? '').trim();
+  if (status.state !== 'waiting_captcha') return status;
+  if (!/^[A-Za-z0-9]{3,12}$/.test(a)) return { ...status, message: 'Type the characters shown in the picture (letters and numbers only).' };
+  inbox = { answer: a };
+  status = { ...status, state: 'checking_captcha', message: 'Checking the CAPTCHA with the portal…' };
+  return status;
 }
 
-async function banner(page: Page, text: string, tone: 'info' | 'warn' = 'info') {
-  await page
-    .evaluate(
-      ([msg, t]) => {
-        let el = document.getElementById('pcmr-portal-banner');
-        if (!el) {
-          el = document.createElement('div');
-          el.id = 'pcmr-portal-banner';
-          document.body?.appendChild(el);
-        }
-        el.setAttribute(
-          'style',
-          `position:fixed;z-index:2147483647;left:50%;bottom:16px;transform:translateX(-50%);background:${t === 'warn' ? '#92400e' : '#0f172a'};color:#fff;font:600 13px/1.45 system-ui,sans-serif;padding:10px 16px;border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.35);max-width:92vw;text-align:center`
-        );
-        el.textContent = msg;
-      },
-      [text, tone] as const
-    )
-    .catch(() => {});
+export function refreshPortalCaptcha(): PortalSyncStatus {
+  if (status.state === 'waiting_captcha') inbox = { refresh: true };
+  return status;
 }
 
-function withoutCaptcha(body: Record<string, unknown>) {
-  const { captcha: _drop, ...rest } = body;
-  return rest;
-}
-
-/** Call the portal's list API from inside the page with the person's own search (same as the portal's pager). */
-async function fetchPage(page: Page, tpl: SearchTemplate, offset: number, limit: number) {
-  return page.evaluate(
-    async ({ url, headers, body }) => {
-      const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), credentials: 'include' });
-      let json: unknown = null;
-      try {
-        json = await res.json();
-      } catch {
-        /* not JSON */
-      }
-      return { status: res.status, json };
-    },
-    // Exactly like the portal's own pager: same search, new offset, and the CAPTCHA answer removed
-    // (the portal's server keeps the validated search in the session).
-    { url: tpl.url, headers: tpl.headers, body: withoutCaptcha({ ...tpl.body, offset, limit, isCountRequest: false }) }
-  );
-}
+/* ---------------------------------------------------------------- portal page helpers */
 
 type PageResult =
   | { kind: 'rows'; rows: RawGepnicRow[]; total: number | null }
@@ -124,95 +89,143 @@ function readResult(r: { status: number; json: unknown }): PageResult {
   }
   const details = j['error-details'];
   if (details && typeof details === 'object' && 'captcha' in (details as object)) {
-    const flag = Number(j.flag);
-    return { kind: 'captcha', expired: flag === 3, message: String((details as Record<string, unknown>).captcha ?? '') };
+    return { kind: 'captcha', expired: Number(j.flag) === 3, message: String((details as Record<string, unknown>).captcha ?? '') };
   }
   return { kind: 'error', message: `HTTP ${r.status}${typeof details === 'string' ? ` — ${details}` : ''}` };
 }
 
-async function relayResults(portal: GepnicPortal, rows: RawGepnicRow[], complete: boolean): Promise<string | undefined> {
-  const url = process.env.RELAY_URL?.trim();
-  const token = process.env.RELAY_TOKEN?.trim();
-  if (!url || !token) return undefined;
+const CAPTCHA_IMG = 'img[alt="Captcha image"]:visible, img[src*="captcha/generate"]:visible';
+const CAPTCHA_INPUT = 'input#captcha:visible, input[name="captcha"]:visible, input[placeholder*="aptcha" i]:visible';
+const DIALOG = '.v-overlay--active [role="dialog"], [role="dialog"]:visible, .v-dialog:visible';
+
+/** Picture of the CAPTCHA currently on screen (the popup's one when a popup is open). */
+async function captchaPicture(page: Page): Promise<string | null> {
   try {
-    const { gzipSync } = await import('node:zlib');
-    const res = await fetch(`${url.replace(/\/$/, '')}/api/portals/ingest`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip', Authorization: `Bearer ${token}` },
-      body: gzipSync(JSON.stringify({ portalCode: portal.code, complete, rows })),
-      signal: AbortSignal.timeout(120_000),
-    });
-    const body = (await res.json().catch(() => ({}))) as { total?: number; error?: string };
-    return res.ok ? `Sent to ${new URL(url).host}: ${body.total ?? rows.length} tenders stored there.` : `Relay to ${new URL(url).host} failed: ${body.error ?? `HTTP ${res.status}`}`;
-  } catch (err) {
-    return `Relay failed: ${err instanceof Error ? err.message.slice(0, 120) : 'error'}`;
+    const img = page.locator(CAPTCHA_IMG).last();
+    await img.waitFor({ state: 'visible', timeout: 20_000 });
+    await img.evaluate((el) => (el as HTMLImageElement).complete || new Promise((r) => el.addEventListener('load', r, { once: true }))).catch(() => {});
+    const png = await img.screenshot({ timeout: 10_000 });
+    return `data:image/png;base64,${png.toString('base64')}`;
+  } catch {
+    return null;
   }
 }
+
+/** Ask the portal for a new CAPTCHA picture (its own refresh icon next to the picture). */
+async function newPicture(page: Page) {
+  const refresh = page.locator('img[src*="refresh"]:visible').last();
+  if (await refresh.count()) await refresh.click({ timeout: 5000 }).catch(() => {});
+  else await page.locator(CAPTCHA_IMG).last().click({ timeout: 5000 }).catch(() => {});
+  await page.waitForTimeout(900);
+}
+
+/** Type the person's answer into the visible CAPTCHA box and submit it (search form or "Time Exceed" popup). */
+async function enterCaptcha(page: Page, answer: string) {
+  const input = page.locator(CAPTCHA_INPUT).last();
+  await input.fill(answer, { timeout: 10_000 });
+  const dialog = page.locator(DIALOG).last();
+  if (await dialog.count()) {
+    const buttons = dialog.locator('button:visible');
+    const n = await buttons.count();
+    for (let i = n - 1; i >= 0; i--) {
+      const text = (await buttons.nth(i).innerText().catch(() => '')).trim();
+      if (text && !/cancel|close|reset|clear|no\b/i.test(text)) {
+        await buttons.nth(i).click({ timeout: 5000 });
+        return;
+      }
+    }
+    await input.press('Enter');
+    return;
+  }
+  const search = page.locator('#btn_Search:visible');
+  if (await search.count()) await search.click({ timeout: 5000 });
+  else await input.press('Enter');
+}
+
+/**
+ * Runs in the portal page: click the "next page" arrow of the portal's pager (the block that holds the
+ * "Items Per Page" select #drp_countPerPage and four arrow buttons: first, previous, next, last).
+ * Plain JavaScript source so no TypeScript helpers leak into the page.
+ */
+const CLICK_NEXT_JS = String.raw`(() => {
+  const sel = document.getElementById('drp_countPerPage');
+  if (!sel) return 'nopager';
+  let root = sel;
+  for (let i = 0; i < 10 && root; i++) {
+    if (root.querySelectorAll('button').length >= 4) break;
+    root = root.parentElement;
+  }
+  if (!root) return 'nopager';
+  const buttons = Array.from(root.querySelectorAll('button'));
+  const next = buttons[buttons.length - 2];
+  if (!next) return 'nopager';
+  if (next.disabled || next.getAttribute('aria-disabled') === 'true' || next.classList.contains('v-btn--disabled')) return 'end';
+  next.click();
+  return 'clicked';
+})()`;
+
+/** Pick the largest "Items Per Page" option the portal offers. Returns true when a new size was chosen. */
+async function choosePageSize(page: Page): Promise<boolean> {
+  try {
+    const select = page.locator('#drp_countPerPage');
+    if (!(await select.count())) return false;
+    await select.first().scrollIntoViewIfNeeded().catch(() => {});
+    const options = page.locator('.v-overlay-container .v-list-item:visible, [role="listbox"] [role="option"]:visible');
+    // Vuetify opens the list from its field wrapper or arrow icon, not always from the read-only input
+    const openers = [
+      select.first().locator('xpath=ancestor::*[contains(@class,"v-field")][1]'),
+      select.first().locator('xpath=ancestor::*[contains(@class,"v-input")][1]//*[contains(@class,"v-select__menu-icon")]'),
+      select.first(),
+    ];
+    let opened = false;
+    for (const opener of openers) {
+      if (!(await opener.count())) continue;
+      await opener.first().click({ force: true, timeout: 4000 }).catch(() => {});
+      if (await options.first().waitFor({ timeout: 2500 }).then(() => true, () => false)) {
+        opened = true;
+        break;
+      }
+    }
+    if (!opened) {
+      console.log('[portal-sync] could not open the portal\'s "Items Per Page" list — paging with its default size');
+      return false;
+    }
+    const labels = await options.allInnerTexts();
+    let best = -1;
+    let bestValue = 0;
+    labels.forEach((text, i) => {
+      const n = Number(text.replace(/[^\d]/g, ''));
+      if (n > bestValue) {
+        bestValue = n;
+        best = i;
+      }
+    });
+    if (best < 0) return false;
+    await options.nth(best).click({ timeout: 5000 });
+    console.log(`[portal-sync] "Items Per Page" set to ${bestValue} (portal offers: ${labels.map((l) => l.trim()).join(', ')})`);
+    return true;
+  } catch {
+    await page.keyboard.press('Escape').catch(() => {});
+    return false;
+  }
+}
+
+/* ---------------------------------------------------------------- the run */
 
 async function run(portal: GepnicPortal) {
   const started = Date.now();
   const rows = new Map<string, RawGepnicRow>();
   const tenders = new Map<string, Tender>();
-  let template: SearchTemplate | null = null;
   let complete = false;
-
   const set = (patch: Partial<PortalSyncStatus>) => (status = { ...status, ...patch });
+  const release = await acquireBrowserSlot();
 
   try {
-    browser = await chromium.launch({ headless: TEST_HEADLESS, args: ['--start-maximized'] });
-    const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: null });
-    const page = await context.newPage();
+    // Images stay on (the CAPTCHA is a picture); /dev/shm flag for containers
+    browser = await chromium.launch({ headless: true, timeout: 30_000, args: ['--disable-dev-shm-usage', '--disable-gpu'] });
+    const page = await (await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 1366, height: 900 } })).newPage();
     let closed = false;
     browser.on('disconnected', () => (closed = true));
-
-    // Watch the person's own searches: the request carries their CAPTCHA answer + search session
-    const pending = new Map<Request, SearchTemplate>();
-    page.on('request', (req) => {
-      if (req.method() !== 'POST' || !LIST_PATH.test(req.url())) return;
-      try {
-        const body = JSON.parse(req.postData() || '{}') as Record<string, unknown>;
-        if (!body.captcha) return; // our own pager calls reuse the template; only searches carry a fresh answer
-        const headers = Object.fromEntries(Object.entries(req.headers()).filter(([k]) => !SKIP_HEADERS.test(k)));
-        pending.set(req, { url: req.url(), headers, body, capturedAt: Date.now() });
-      } catch {
-        /* ignore */
-      }
-    });
-    page.on('response', async (res) => {
-      const tpl = pending.get(res.request());
-      if (!tpl) return;
-      pending.delete(res.request());
-      let json: unknown = null;
-      try {
-        json = await res.json();
-      } catch {
-        return;
-      }
-      const r = readResult({ status: res.status(), json });
-      if (r.kind === 'rows') {
-        template = { ...tpl, rows: r.rows };
-        if (r.total) set({ total: r.total });
-      }
-    });
-
-    const base = TEST_BASE || portal.base;
-    set({ state: 'waiting_captcha', message: `Type the CAPTCHA on ${portal.name} and press Search (leave Tender ID and Title empty).` });
-    await page.goto(`${base}/#/ActiveTenders`, { waitUntil: 'domcontentloaded', timeout: 60_000 });
-    await banner(page, 'PCMR: type the CAPTCHA and press Search (leave Tender ID / Title empty). The app then collects every page automatically — keep this window open.');
-
-    // 1) Wait for the person's first successful search
-    const waitForTemplate = async (deadline: number, since: number) => {
-      while (!closed && !cancelRequested && Date.now() < deadline) {
-        if (template && template.capturedAt >= since) return true;
-        await new Promise((r) => setTimeout(r, 500));
-      }
-      return Boolean(template && template.capturedAt >= since);
-    };
-    if (!(await waitForTemplate(started + FIRST_SEARCH_MS, started))) {
-      throw Object.assign(new Error(closed ? 'The portal window was closed before a search was made.' : cancelRequested ? 'Cancelled.' : 'No search was made within 6 minutes.'), {
-        code: cancelRequested ? 'CANCELLED' : 'NO_SEARCH',
-      });
-    }
 
     const take = (list: RawGepnicRow[]) => {
       for (const row of list) {
@@ -222,71 +235,154 @@ async function run(portal: GepnicPortal) {
         if (t) tenders.set(t.id, t);
       }
     };
-    // The person's search already returned its first page
-    const firstTpl = template as SearchTemplate | null;
-    take(firstTpl?.rows ?? []);
 
-    // 2) Page through the whole active list with the person's search session
-    let offset = Number(firstTpl?.body.offset ?? 0) + (firstTpl?.rows?.length ?? 0);
-    if (firstTpl?.rows && firstTpl.rows.length === 0) complete = true;
-    let limit = PAGE_SIZE;
-    let errors = 0;
-    set({ state: 'collecting', message: `Collecting active tenders from ${portal.name}…` });
-    while (!complete && !closed && !cancelRequested && Date.now() - started < HARD_LIMIT_MS) {
-      if (status.total !== null && offset >= status.total) {
+    // Record every tender list the portal's own page loads (the search, then each page we click to)
+    let listResponses = 0;
+    let captchaRejections = 0;
+    let pagesAtSolve = 0;
+    let solvedAt = Date.now();
+    let lastError = '';
+    page.on('response', async (res) => {
+      if (res.request().method() !== 'POST' || !LIST_PATH.test(res.url())) return;
+      let json: unknown = null;
+      try {
+        json = await res.json();
+      } catch {
+        return;
+      }
+      const r = readResult({ status: res.status(), json });
+      if (r.kind === 'rows') {
+        take(r.rows);
+        if (r.total) set({ total: r.total });
+        listResponses++;
+        set({ collected: tenders.size, pages: listResponses });
+      } else if (r.kind === 'captcha') {
+        captchaRejections++;
+        if (r.expired) {
+          console.log(`[portal-sync] ${portal.code}: portal asked for the CAPTCHA again after ${listResponses - pagesAtSolve} page(s) / ${Math.round((Date.now() - solvedAt) / 1000)} s`);
+        }
+      } else {
+        lastError = r.message;
+      }
+    });
+
+    const waitFor = async (cond: () => boolean, deadline: number) => {
+      while (!closed && !cancelRequested && Date.now() < deadline) {
+        if (cond()) return true;
+        await new Promise((r) => setTimeout(r, 300));
+      }
+      return cond();
+    };
+
+    /**
+     * Show the CAPTCHA on screen in the app until a person answers it correctly.
+     * Resolves true once the portal returned a tender list after the answer.
+     */
+    const solveWithPerson = async (prompt: string): Promise<boolean> => {
+      let message = prompt;
+      const deadline = Date.now() + ANSWER_WAIT_MS;
+      while (!closed && !cancelRequested && Date.now() < deadline) {
+        const picture = await captchaPicture(page);
+        if (!picture) throw Object.assign(new Error(`${portal.name} did not show its CAPTCHA picture — the portal may be down or blocking this server.`), { code: 'NO_CAPTCHA' });
+        inbox = null;
+        set({ state: 'waiting_captcha', captchaImage: picture, message });
+        await waitFor(() => inbox !== null, deadline);
+        const msg = inbox as { answer?: string; refresh?: boolean } | null;
+        inbox = null;
+        if (!msg) break;
+        if (msg.refresh) {
+          await newPicture(page);
+          message = prompt;
+          continue;
+        }
+        const beforeRows = listResponses;
+        const beforeRejects = captchaRejections;
+        set({ state: 'checking_captcha', captchaImage: null, message: 'Checking the CAPTCHA with the portal…' });
+        await enterCaptcha(page, msg.answer!);
+        await waitFor(() => listResponses > beforeRows || captchaRejections > beforeRejects, Date.now() + 25_000);
+        if (listResponses > beforeRows) {
+          pagesAtSolve = listResponses;
+          solvedAt = Date.now();
+          return true;
+        }
+        message = 'The portal did not accept that CAPTCHA. Type the new picture.';
+        await page.waitForTimeout(700);
+      }
+      return false;
+    };
+
+    // 1) Open the portal and get the person's CAPTCHA answer
+    const base = TEST_BASE || portal.base;
+    set({ message: `Opening ${portal.name}…` });
+    await page.goto(`${base}/#/ActiveTenders`, { waitUntil: 'domcontentloaded', timeout: 60_000 });
+    if (!(await solveWithPerson(`Type the characters shown to load ${portal.name}'s tenders.`))) {
+      throw Object.assign(new Error(closed ? 'The portal session closed.' : cancelRequested ? 'Cancelled.' : 'Nobody typed the CAPTCHA within 6 minutes.'), {
+        code: cancelRequested ? 'CANCELLED' : 'NO_SEARCH',
+      });
+    }
+    set({ state: 'collecting', captchaImage: null, message: `Collecting active tenders from ${portal.name}…` });
+    await page.waitForTimeout(800);
+
+    // 2) Largest "Items Per Page" the portal offers — fewer pages to click through
+    {
+      const before = listResponses;
+      const rejects = captchaRejections;
+      if (await choosePageSize(page)) await waitFor(() => listResponses > before || captchaRejections > rejects, Date.now() + 30_000);
+    }
+
+    // 3) Click the portal's own "next page" arrow until it is disabled (or every listing is in)
+    let stalls = 0;
+    let seenRejects = captchaRejections;
+    while (!closed && !cancelRequested && Date.now() - started < HARD_LIMIT_MS) {
+      if (status.total !== null && rows.size >= status.total) {
         complete = true;
         break;
       }
-      const r = readResult(await fetchPage(page, template!, offset, limit));
-      if (r.kind === 'captcha') {
-        // Portal ended the search session — ask the person for the next CAPTCHA (popup on the portal page)
-        set({ state: 'waiting_captcha', message: `${portal.name} asked for a new CAPTCHA — type it in the portal window (search again if no popup appears). ${tenders.size} tenders collected so far.` });
-        await banner(page, `PCMR: the portal ended the search session. Type the new CAPTCHA and press Search again — collection continues from tender ${offset + 1}.`, 'warn');
-        const since = Date.now();
-        if (!(await waitForTemplate(since + RECAPTCHA_MS, since))) break;
-        take((template as SearchTemplate | null)?.rows ?? []);
-        set({ state: 'collecting', collected: tenders.size });
+      if (captchaRejections > seenRejects) {
+        // Portal ended the search session ("Time Exceed") and shows its CAPTCHA popup again
+        await page.waitForTimeout(800);
+        if (!(await solveWithPerson(`${portal.name} asked for the CAPTCHA again. ${tenders.size} tenders collected so far — type it to continue.`))) break;
+        seenRejects = captchaRejections;
+        set({ state: 'collecting', captchaImage: null, message: `Collecting active tenders from ${portal.name}… (${tenders.size} so far)` });
         continue;
       }
-      if (r.kind === 'error') {
-        if (++errors >= 3) {
-          set({ message: `Stopped after repeated portal errors (${r.message}).` });
-          break;
-        }
-        await new Promise((res) => setTimeout(res, 2000 * errors));
-        continue;
-      }
-      errors = 0;
-      if (r.total) set({ total: r.total });
-      take(r.rows);
-      offset += r.rows.length;
-      set({ collected: tenders.size, pages: status.pages + 1, message: `Collected ${offset}${status.total ? ` of ${status.total}` : ''} listings from ${portal.name}…` });
-      await banner(page, `PCMR: collecting… ${offset}${status.total ? ` of ${status.total}` : ''} listings. Keep this window open.`);
-
-      const total = status.total;
-      if (!r.rows.length || (total !== null && offset >= total)) {
+      const before = listResponses;
+      const click = String(await page.evaluate(CLICK_NEXT_JS).catch(() => 'error'));
+      if (click === 'end') {
         complete = true;
         break;
       }
-      // The portal may cap the page size below what we asked for — follow its size
-      if (r.rows.length < limit) {
-        if (total === null) {
-          complete = true;
+      if (click !== 'clicked') {
+        if (++stalls >= 4) {
+          set({ message: `Could not find the portal's page buttons (${click}). ${lastError}`.trim() });
           break;
         }
-        limit = r.rows.length;
+        await page.waitForTimeout(1500);
+        continue;
       }
-      await new Promise((res) => setTimeout(res, PAGE_GAP_MS));
+      const got = await waitFor(() => listResponses > before || captchaRejections > seenRejects, Date.now() + 30_000);
+      if (!got) {
+        if (++stalls >= 4) {
+          set({ message: `The portal stopped answering page requests.${lastError ? ` (${lastError})` : ''}` });
+          break;
+        }
+        continue;
+      }
+      if (listResponses > before) stalls = 0;
+      set({ message: `Collected ${rows.size}${status.total ? ` of ${status.total}` : ''} listings from ${portal.name}…` });
+      await page.waitForTimeout(PAGE_GAP_MS);
     }
 
     if (cancelRequested) throw Object.assign(new Error('Cancelled.'), { code: 'CANCELLED' });
-    await banner(page, `PCMR: done — ${tenders.size} open tenders collected. You can close this window.`);
     await browser.close().catch(() => {});
     browser = null;
 
-    set({ state: 'saving', message: 'Saving tenders…' });
+    set({ state: 'saving', captchaImage: null, message: 'Saving tenders…' });
     const result = await replacePortalTenders(portal.code, [...tenders.values()], complete, 'local');
-    const relay = await relayResults(portal, [...rows.values()], complete);
+    // Send this portal's stored list to the live site (when RELAY_URL is set)
+    const mirror = await pushToLive(portal.code);
+    const sent = mirror.results.find((r) => r.key === portal.code);
+    const relay = mirror.configured && sent ? (sent.ok ? `Sent to ${mirror.target}: ${sent.message}.` : `Not sent to the live site: ${sent.message}`) : undefined;
     set({
       state: 'done',
       collected: tenders.size,
@@ -310,25 +406,23 @@ async function run(portal: GepnicPortal) {
     }
     set({
       state: code === 'CANCELLED' ? 'cancelled' : 'error',
+      captchaImage: null,
       errorCode: (code as PortalSyncStatus['errorCode']) ?? 'BROWSER',
       message: `${err instanceof Error ? err.message.split('\n')[0].slice(0, 200) : 'Portal sync failed.'}${saved}`,
     });
+  } finally {
+    inbox = null;
+    release();
   }
 }
 
 export function startPortalSync(code: string): PortalSyncStatus {
-  if (['starting', 'waiting_captcha', 'collecting', 'saving'].includes(status.state)) return { ...status, errorCode: 'BUSY' };
+  if (['starting', 'waiting_captcha', 'checking_captcha', 'collecting', 'saving'].includes(status.state)) return { ...status, errorCode: 'BUSY' };
   const portal = gepnicPortal(code);
   if (!portal) return { ...status, state: 'error', errorCode: 'UNKNOWN_PORTAL', message: `Unknown portal "${code}".` };
-  if (!hasDisplay() && !TEST_HEADLESS) {
-    status = {
-      portalCode: portal.code, portalName: portal.name, state: 'error', errorCode: 'NO_DISPLAY', startedAt: null, total: null, collected: 0, pages: 0,
-      message: 'Portal sync opens the portal in a browser window for you to type its CAPTCHA, and this server has no screen (e.g. Render). Run it from the app on an office PC ("npm run dev"); with RELAY_URL set there, results are sent here automatically.',
-    };
-    return status;
-  }
   cancelRequested = false;
-  status = { portalCode: portal.code, portalName: portal.name, state: 'starting', message: `Opening ${portal.name}…`, startedAt: new Date().toISOString(), total: null, collected: 0, pages: 0 };
+  inbox = null;
+  status = { portalCode: portal.code, portalName: portal.name, state: 'starting', message: `Opening ${portal.name}…`, startedAt: new Date().toISOString(), captchaImage: null, total: null, collected: 0, pages: 0 };
   void run(portal);
   return status;
 }

@@ -40,6 +40,8 @@ interface TenderDrawerProps {
   onNotify: (message: string, tone?: 'success' | 'info') => void;
   /** Remove an estimator-added (IREPS) tender. */
   onRemoveManual: (tender: Tender) => void;
+  /** Admin: may remove estimator-added / imported IREPS entries. */
+  canManage: boolean;
 }
 
 const STATE_PILL: Record<Tender['jurisdiction'], string> = {
@@ -54,7 +56,7 @@ export function TenderDrawer(props: TenderDrawerProps) {
   const {
     tender, initialTab, onClose, canStepPrev, canStepNext, stepPositionLabel, onStepPrev, onStepNext, vendors, company,
     analysis, analysisLoading, analysisError, onRunAnalysis, isShortlisted, onToggleShortlist, onRfqDispatched,
-    onViewRfqLog, onOpenPq, onNavigate, onNotify, onRemoveManual,
+    onViewRfqLog, onOpenPq, onNavigate, onNotify, onRemoveManual, canManage,
   } = props;
 
   const [activeTab, setActiveTab] = useState<DrawerTab>(initialTab);
@@ -123,6 +125,7 @@ export function TenderDrawer(props: TenderDrawerProps) {
               onToggleShortlist={onToggleShortlist}
               onClose={onClose}
               onRemoveManual={onRemoveManual}
+              canManage={canManage}
             />
 
             {/* Tabs */}
@@ -203,7 +206,7 @@ export function TenderDrawer(props: TenderDrawerProps) {
 }
 
 function DrawerHeader({
-  tender, stepPositionLabel, canStepPrev, canStepNext, onStepPrev, onStepNext, isShortlisted, onToggleShortlist, onClose, onRemoveManual,
+  tender, stepPositionLabel, canStepPrev, canStepNext, onStepPrev, onStepNext, isShortlisted, onToggleShortlist, onClose, onRemoveManual, canManage,
 }: {
   tender: Tender;
   stepPositionLabel: string;
@@ -214,6 +217,7 @@ function DrawerHeader({
   isShortlisted: boolean;
   onToggleShortlist: (id: string) => void;
   onClose: () => void;
+  canManage: boolean;
   onRemoveManual: (tender: Tender) => void;
 }) {
   const [confirmRemove, setConfirmRemove] = useState(false);
@@ -239,7 +243,7 @@ function DrawerHeader({
           <span className="ml-1.5 font-mono text-[11px] tabular-nums text-slate-400">{stepPositionLabel}</span>
         </div>
         <div className="flex items-center gap-1.5">
-          {(tender.sourceMode === 'manual' || tender.sourceMode === 'ireps_session') &&
+          {canManage && (tender.sourceMode === 'manual' || tender.sourceMode === 'ireps_session') &&
             (confirmRemove ? (
               <button type="button" onClick={() => onRemoveManual(tender)} onBlur={() => setConfirmRemove(false)} className="h-7 rounded-md bg-red-600 px-2 text-[11.5px] font-semibold text-white hover:bg-red-700">
                 Confirm remove

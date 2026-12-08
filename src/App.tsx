@@ -31,6 +31,10 @@ import { formatDateShort, getEligibilityMeta, getValueBand, hasPublishedValue } 
 import { getTenderRelevance } from './utils/relevance';
 import { buildSearchIndex, matchesQuery, parseQuery, scoreMatch, type SearchIndexEntry } from './utils/search';
 import { CompanyWorkspace, useCompanyData } from './components/CompanyWorkspace';
+import { IrepsSyncDialog } from './components/IrepsSyncDialog';
+import { AdminSignIn, useAdmin } from './components/AdminAccess';
+import { SyncCenter } from './components/SyncCenter';
+import { isDue, useFreshness } from './components/DataSources';
 import { loadAlertMode, notifyNewTenders, saveAlertMode, type AlertMode } from './utils/alerts';
 import { AddIrepsTender } from './components/AddIrepsTender';
 import { isAssistedActive, type AssistedStatus } from './types/ireps';
@@ -335,6 +339,13 @@ export default function App() {
   }, [applyFeed, pushToast]);
 
   /* ---------- Assisted IREPS sync (user logs in; visible tenders are imported) ---------- */
+  // IREPS sync with the login inside the app (CAPTCHA + mobile → OTP → every results page)
+  const [irepsSyncOpen, setIrepsSyncOpen] = useState(false);
+  // Clients browse; admins (signed in) run the daily portal sync
+  const admin = useAdmin();
+  const [adminSignInOpen, setAdminSignInOpen] = useState(false);
+  const { items: freshness, reload: reloadFreshness } = useFreshness(300_000);
+  const syncDueCount = admin.admin ? (freshness ?? []).filter(isDue).length : 0;
   const startAssistedSync = useCallback(async () => {
     try {
       const res = await fetch('/api/ireps/assisted-sync', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ timeoutSec: 120 }) });
@@ -791,6 +802,14 @@ export default function App() {
         onToggleCollapsed={() => setSidebarCollapsed((value) => !value)}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
+        isAdmin={admin.admin}
+        adminDevMode={admin.devMode}
+        syncDueCount={syncDueCount}
+        onAdminSignIn={() => setAdminSignInOpen(true)}
+        onAdminSignOut={() => {
+          void admin.signOut();
+          if (activeView === 'SYNC_CENTER') setActiveView('INTELLIGENCE');
+        }}
       />
 
       {/* Main workspace */}
@@ -818,7 +837,8 @@ export default function App() {
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
           tabCounts={tabCounts}
           otherStates={otherStates}
-          onPortalImported={() => void loadTenders(false)}
+          isAdmin={admin.admin}
+          onOpenSyncCenter={() => setActiveView('SYNC_CENTER')}
           valueBand={valueBand}
           valueBandCounts={valueBandCounts}
           onValueBandChange={(band) => {
@@ -867,9 +887,10 @@ export default function App() {
                 onOpenTender={handleOpenTender}
                 selectedTenderId={selectedTender?.id ?? null}
                 irepsMode={stateScope === 'IREPS'}
+                canManage={admin.admin}
                 onAddIreps={() => setIrepsDialogOpen(true)}
                 assisted={assisted}
-                onAssistedSync={() => void startAssistedSync()}
+                onAssistedSync={() => setIrepsSyncOpen(true)}
                 onAssistedCancel={() => void cancelAssistedSync()}
                 onAssistedDismiss={() => setAssisted(null)}
                 pendingUpdate={pendingFeed ? { added: pendingFeed.added.length, revised: pendingFeed.revised.length, removed: pendingFeed.removed } : null}
@@ -901,6 +922,25 @@ export default function App() {
             <RfqLogView history={rfqHistory} onBackToIntelligence={() => setActiveView('INTELLIGENCE')} />
           )}
 
+          {activeView === 'SYNC_CENTER' &&
+            (admin.admin ? (
+              <SyncCenter
+                onImported={() => {
+                  void loadTenders(false);
+                  void reloadFreshness();
+                }}
+                onOpenIreps={() => setIrepsSyncOpen(true)}
+              />
+            ) : (
+              <div className="mx-auto mt-16 max-w-sm rounded-lg border border-slate-200 bg-white p-6 text-center">
+                <div className="text-[14px] font-semibold text-slate-900">Admins only</div>
+                <p className="mt-1 text-[12.5px] text-slate-500">Sign in as admin to run the daily portal sync.</p>
+                <button type="button" onClick={() => setAdminSignInOpen(true)} className="mt-4 h-9 rounded-md bg-slate-900 px-4 text-[12.5px] font-semibold text-white hover:bg-slate-800">
+                  Admin sign in
+                </button>
+              </div>
+            ))}
+
           {(['PQ_CHECK', 'BID_TRACKER', 'QUOTE_COMPARISON', 'CERTIFICATES', 'QUANTITIES', 'FINANCIALS'] as SidebarView[]).includes(activeView) && (
             <CompanyWorkspace view={activeView} store={company} selectedTender={pqTender} onNavigate={setActiveView} />
           )}
@@ -908,6 +948,11 @@ export default function App() {
       </div>
 
       {/* Analyze slide-over drawer */}
+      <AdminSignIn open={adminSignInOpen} onClose={() => setAdminSignInOpen(false)} onSignIn={admin.signIn} />
+      <IrepsSyncDialog open={irepsSyncOpen} onClose={() => setIrepsSyncOpen(false)} onImported={() => {
+          void loadTenders(false);
+          void reloadFreshness();
+        }} />
       <TenderDrawer
         tender={selectedTender}
         initialTab={drawerInitialTab}
@@ -940,6 +985,7 @@ export default function App() {
           setActiveView(view);
         }}
         onNotify={pushToast}
+        canManage={admin.admin}
         onRemoveManual={async (tender) => {
           const res = await fetch(`/api/tenders/manual/${encodeURIComponent(tender.id)}`, { method: 'DELETE' }).catch(() => null);
           if (!res || !res.ok) {

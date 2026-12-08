@@ -2,6 +2,7 @@ import * as cheerio from 'cheerio';
 import { type Page } from 'playwright';
 import { acquireBrowserSlot, launchChromium } from './browser.ts';
 import { proxyFor, proxySummary } from './proxy.ts';
+import { irepsLocation } from './irepsZones.ts';
 import { GoogleGenAI } from '@google/genai';
 import type {
   FeedMeta,
@@ -1486,6 +1487,49 @@ export function buildIrepsTender(
  * Insert or refresh IREPS tenders captured from a user's logged-in session.
  * Existing entries keep their first-seen time; closing date / value / title are refreshed (corrigenda).
  */
+/** IREPS tender from anywhere in India (assisted session): location from the zone / division text. */
+export function buildIrepsTenderAnywhere(
+  f: { tenderNumber: string; title: string; valueCr: number | null; closingMs: number; department?: string; locationText: string },
+  source: 'ireps_session'
+): Tender {
+  let loc = irepsLocation(f.locationText);
+  if (loc.state === 'India') loc = irepsLocation(`${f.locationText} ${f.title}`);
+  const valueCr = f.valueCr && f.valueCr > 0 ? f.valueCr : 0;
+  const authority = String(f.department ?? '').replace(/\s+/g, ' ').trim().slice(0, 160) || `${loc.zone} — ${loc.division}`;
+  const category = inferCategory(f.title);
+  const now = new Date().toISOString();
+  return {
+    id: `ireps-${f.tenderNumber.toLowerCase().replace(/[^a-z0-9]/g, '')}`,
+    tenderNumber: f.tenderNumber,
+    title: f.title,
+    authority,
+    authorityShort: 'IREPS',
+    jurisdiction: 'IREPS',
+    locationState: loc.state,
+    district: loc.district,
+    railwayDivision: `${loc.zone} · ${loc.division}`,
+    portalName: 'IREPS (Railways)',
+    portalDomain: 'ireps.gov.in',
+    portalUrl: IREPS_SEARCH_URL,
+    verifyUrl: IREPS_SEARCH_URL,
+    category,
+    domainTags: ['IREPS', loc.zone],
+    estimatedValueCr: Number(valueCr.toFixed(4)),
+    eligibility: valueCr > 0 ? classifyEligibility(valueCr) : 'UNKNOWN',
+    matchScore: valueCr > 0 ? computePcmrMatchScore({ title: f.title, authority, district: loc.district, locationState: loc.state, estimatedValueCr: valueCr, category }) : 0,
+    matchScoreAvailable: valueCr > 0,
+    closingDate: new Date(f.closingMs).toISOString(),
+    daysRemaining: Math.ceil((f.closingMs - Date.now()) / 86_400_000),
+    publishedDate: now,
+    completionPeriodMonths: 0,
+    bidSystem: 'Single-Stage Two-Bid',
+    scopeSummary: `Indian Railways tender — ${loc.zone}, ${loc.division}. Imported from an IREPS session; open IREPS and search the tender number for the NIT and corrigenda before bidding.`,
+    keyMaterials: inferDefaultMaterials(category),
+    sourceMode: source,
+    firstSeenAt: now,
+  };
+}
+
 export async function upsertIrepsTenders(tenders: Tender[]): Promise<{ added: number; updated: number; tenders: Tender[] }> {
   await ensureLoaded();
   const byId = new Map((state.manual ?? []).map((t) => [t.id, t]));
@@ -1532,10 +1576,13 @@ export async function replacePortalTenders(
   portalCode: string,
   tenders: Tender[],
   complete: boolean,
-  via: 'local' | 'relay'
+  via: 'local' | 'relay',
+  /** When the portal was actually synced (a relay passes the PC's sync time). */
+  syncedAt?: string
 ): Promise<{ added: number; updated: number; removed: number; total: number }> {
   await ensureLoaded();
   const now = new Date().toISOString();
+  const at = syncedAt && Number.isFinite(Date.parse(syncedAt)) && Date.parse(syncedAt) <= Date.now() + 60_000 ? new Date(syncedAt).toISOString() : now;
   const others = (state.manual ?? []).filter((t) => t.portalCode !== portalCode);
   const previous = new Map((state.manual ?? []).filter((t) => t.portalCode === portalCode).map((t) => [t.id, t]));
   const firstImport = previous.size === 0;
@@ -1563,7 +1610,7 @@ export async function replacePortalTenders(
   state = {
     ...state,
     manual: [...others, ...next.values()],
-    portalSyncs: { ...(state.portalSyncs ?? {}), [portalCode]: { at: now, count: next.size, complete, via } },
+    portalSyncs: { ...(state.portalSyncs ?? {}), [portalCode]: { at, count: next.size, complete, via } },
     version: state.version + 1,
   };
   await saveState(state);
@@ -1647,4 +1694,134 @@ export async function ingestRelayedPortal(jurisdiction: string, note: string, co
   state = { ...state, track, relayed: { ...(state.relayed ?? {}), [jurisdiction]: { at: nowIso, note: note.slice(0, 300), tenders: merged } }, version: state.version + 1 };
   await saveState(state);
   return { stored: merged.length, added };
+}
+
+
+/** Office PC: send IREPS tenders captured in an assisted login session to the hosted app. */
+export async function relayIrepsTenders(tenders: Tender[]): Promise<string | undefined> {
+  const url = process.env.RELAY_URL?.trim();
+  const token = process.env.RELAY_TOKEN?.trim();
+  if (!url || !token || !tenders.length) return undefined;
+  try {
+    const res = await fetch(`${url.replace(/\/$/, '')}/api/ireps/relay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ tenders }),
+      signal: AbortSignal.timeout(60_000),
+    });
+    const body = (await res.json().catch(() => ({}))) as { added?: number; error?: string };
+    return res.ok ? `Sent to ${new URL(url).host} (${body.added ?? 0} new there).` : `Could not send to ${new URL(url).host}: ${body.error ?? `HTTP ${res.status}`}`;
+  } catch (err) {
+    return `Could not send to the hosted app: ${err instanceof Error ? err.message.slice(0, 100) : 'error'}`;
+  }
+}
+
+/** Hosted app: accept relayed IREPS session tenders (token-checked by the route). */
+export async function ingestRelayedIreps(input: unknown[], syncedAt?: string) {
+  const now = Date.now();
+  const tenders = input
+    .filter((t): t is Tender => !!t && typeof t === 'object' && typeof (t as Tender).id === 'string' && /^ireps-[a-z0-9]{2,80}$/.test((t as Tender).id))
+    .filter((t) => t.jurisdiction === 'IREPS' && typeof t.title === 'string' && Date.parse(t.closingDate) > now)
+    .slice(0, 5000)
+    .map((t) => ({ ...t, sourceMode: 'ireps_session' as const, portalCode: undefined }));
+  const result = await upsertIrepsTenders(tenders);
+  if (tenders.length) await recordPortalSync('IREPS', tenders.length, true, 'relay', syncedAt);
+  return result;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Data freshness (shown to clients): when each source was last updated                        */
+/* ------------------------------------------------------------------------------------------ */
+
+/** Record a finished assisted sync that is not a GePNIC portal (IREPS). */
+export async function recordPortalSync(code: string, count: number, complete: boolean, via: 'local' | 'relay', syncedAt?: string) {
+  await ensureLoaded();
+  const at = syncedAt && Number.isFinite(Date.parse(syncedAt)) && Date.parse(syncedAt) <= Date.now() + 60_000 ? new Date(syncedAt).toISOString() : new Date().toISOString();
+  state = { ...state, portalSyncs: { ...(state.portalSyncs ?? {}), [code]: { at, count, complete, via } } };
+  await saveState(state);
+}
+
+export interface FreshnessItem {
+  key: string;
+  name: string;
+  group: 'auto' | 'daily';
+  region: string;
+  updatedAt: string | null;
+  count: number;
+  status: 'live' | 'fresh' | 'stale' | 'never' | 'down';
+  /** Portal is under its operator's maintenance — not expected in the daily run. */
+  maintenance?: boolean;
+}
+
+const DAILY_FRESH_MS = 30 * 3600_000;
+
+export async function getFreshness(dailyPortals: Array<{ code: string; name: string; state: string; maintenance?: boolean }>): Promise<FreshnessItem[]> {
+  await ensureLoaded();
+  const res = buildResponse();
+  const now = Date.now();
+  const open = res.tenders;
+  const items: FreshnessItem[] = [];
+  for (const j of ['TS', 'AP'] as const) {
+    const p = res.portals.find((x) => x.jurisdiction === j);
+    const count = open.filter((t) => t.jurisdiction === j).length;
+    items.push({
+      key: j,
+      name: j === 'TS' ? 'Telangana eProcurement' : 'Andhra Pradesh eProcurement',
+      group: 'auto',
+      region: j === 'TS' ? 'Telangana' : 'Andhra Pradesh',
+      updatedAt: p?.status === 'live' ? (p.relayed ? p.checkedAt : state.lastSuccessAt) : (p?.checkedAt ?? null),
+      count,
+      status: p?.status === 'live' ? 'live' : count ? 'stale' : 'down',
+    });
+  }
+  const syncs = state.portalSyncs ?? {};
+  const daily: Array<{ code: string; name: string; state: string; maintenance?: boolean }> = [...dailyPortals, { code: 'IREPS', name: 'IREPS — Indian Railways', state: 'India' }];
+  for (const d of daily) {
+    const rec = syncs[d.code];
+    const count = d.code === 'IREPS' ? open.filter((t) => t.jurisdiction === 'IREPS').length : open.filter((t) => t.portalCode === d.code).length;
+    items.push({
+      key: d.code,
+      name: d.name,
+      group: 'daily',
+      region: d.state,
+      updatedAt: rec?.at ?? null,
+      count,
+      status: !rec ? 'never' : now - Date.parse(rec.at) < DAILY_FRESH_MS ? 'fresh' : 'stale',
+      maintenance: d.maintenance || undefined,
+    });
+  }
+  return items;
+}
+
+
+/* ------------------------------------------------------------------------------------------ */
+/* Mirror: what this server holds from assisted syncs (pushed to the hosted app by relayMirror) */
+/* ------------------------------------------------------------------------------------------ */
+
+export async function getStoredSessions(): Promise<{
+  portals: Array<{ code: string; syncedAt: string; complete: boolean; tenders: Tender[] }>;
+  ireps: { syncedAt: string | null; tenders: Tender[] };
+}> {
+  await ensureLoaded();
+  const now = Date.now();
+  const open = (t: Tender) => Date.parse(t.closingDate) > now;
+  const manual = state.manual ?? [];
+  const syncs = state.portalSyncs ?? {};
+  const portals = Object.entries(syncs)
+    .filter(([code]) => code !== 'IREPS')
+    .map(([code, rec]) => ({ code, syncedAt: rec.at, complete: rec.complete, tenders: manual.filter((t) => t.portalCode === code && open(t)) }));
+  const ireps = manual.filter((t) => t.jurisdiction === 'IREPS' && t.sourceMode === 'ireps_session' && open(t));
+  return { portals, ireps: { syncedAt: syncs.IREPS?.at ?? null, tenders: ireps } };
+}
+
+/** Hosted app: a portal's stored tenders mirrored from the office PC (token-checked by the route). */
+export async function ingestMirroredPortal(code: string, jurisdiction: string, region: string, input: unknown[], complete: boolean, syncedAt?: string) {
+  const now = Date.now();
+  const prefix = `gep-${code.toLowerCase()}-`;
+  const tenders = input
+    .filter((t): t is Tender => !!t && typeof t === 'object' && typeof (t as Tender).id === 'string' && (t as Tender).id.startsWith(prefix) && (t as Tender).id.length < 120)
+    .filter((t) => typeof t.title === 'string' && typeof t.tenderNumber === 'string' && Date.parse(t.closingDate) > now)
+    .slice(0, 100_000)
+    .map((t) => ({ ...t, jurisdiction: jurisdiction as Tender['jurisdiction'], locationState: region, sourceMode: 'portal_session' as const, portalCode: code }));
+  return replacePortalTenders(code, tenders, complete, 'relay', syncedAt);
 }

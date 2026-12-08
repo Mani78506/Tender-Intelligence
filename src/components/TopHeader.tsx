@@ -15,7 +15,7 @@ import type {
   WorkspaceTab,
 } from '../types/tender';
 import { formatSyncTime } from '../utils/formatters';
-import { PortalSyncPanel } from './PortalSyncPanel';
+import { DataSourcesList, useFreshness } from './DataSources';
 
 interface TopHeaderProps {
   stateScope: StateScopeFilter;
@@ -45,8 +45,9 @@ interface TopHeaderProps {
   feedMeta: FeedMeta | null;
   alertMode: AlertMode;
   onAlertModeChange: (mode: AlertMode) => void;
-  /** A CAPTCHA-portal sync finished — reload the tender list. */
-  onPortalImported: () => void;
+  /** Signed-in admin: diagnostics, Sync Live Portals and the Sync Center link. Clients see data sources only. */
+  isAdmin: boolean;
+  onOpenSyncCenter: () => void;
 }
 
 const STATE_OPTIONS: Array<{ value: StateScopeFilter; label: string; short: string; hint: string; divider?: boolean }> = [
@@ -76,9 +77,10 @@ const DOMAIN_OPTIONS: DropdownOption<'ALL' | TenderCategory>[] = [
 
 export function TopHeader({
   stateScope, onChangeStateScope, otherStates, searchQuery, searchPending, resultCount, onSearchChange, syncMode, syncLabel, lastSyncedAt, portals,
-  groundingSources, isSyncing, onSyncNow, onOpenMobileMenu, tabCounts, valueBand, valueBandCounts, onValueBandChange, categoryFilter, onCategoryChange, feedMeta, alertMode, onAlertModeChange, onPortalImported,
+  groundingSources, isSyncing, onSyncNow, onOpenMobileMenu, tabCounts, valueBand, valueBandCounts, onValueBandChange, categoryFilter, onCategoryChange, feedMeta, alertMode, onAlertModeChange, isAdmin, onOpenSyncCenter,
 }: TopHeaderProps) {
   const [showPortalPopover, setShowPortalPopover] = useState(false);
+  const { items: freshness } = useFreshness(showPortalPopover ? 30_000 : 300_000);
   const popoverRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
@@ -259,6 +261,8 @@ export function TopHeader({
                   data-portal-diagnostics
                   className="fixed right-3 top-[60px] z-50 max-h-[80vh] w-[min(420px,calc(100vw-24px))] overflow-y-auto rounded-lg border border-slate-200 bg-white p-4 shadow-xl"
                 >
+                  {isAdmin ? (
+                    <>
                   <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
                     <div className="flex items-center gap-2 text-xs font-semibold text-slate-900">
                       <Server className="h-3.5 w-3.5 text-slate-500" />
@@ -308,9 +312,33 @@ export function TopHeader({
                     ))}
                   </div>
                   <div className="mt-3 border-t border-slate-200 pt-3">
-                    <PortalSyncPanel onImported={onPortalImported} />
+                    <div className="mb-2 flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold text-slate-800">What clients see</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowPortalPopover(false);
+                          onOpenSyncCenter();
+                        }}
+                        className="text-[11.5px] font-semibold text-indigo-600 hover:text-indigo-800"
+                      >
+                        Open Sync Center →
+                      </button>
+                    </div>
+                    <DataSourcesList items={freshness} />
                   </div>
-                  {groundingSources.length > 0 && (
+                    </>
+                  ) : (
+                    <>
+                  <div className="flex items-center gap-2 border-b border-slate-100 pb-3 text-xs font-semibold text-slate-900">
+                    <Server className="h-3.5 w-3.5 text-slate-500" />
+                    Data sources
+                  </div>
+                  <p className="mt-2 mb-3 text-[11.5px] leading-snug text-slate-500">Where the tenders come from and when each source was last updated (IST).</p>
+                  <DataSourcesList items={freshness} />
+                    </>
+                  )}
+                  {isAdmin && groundingSources.length > 0 && (
                     <div className="mt-3 border-t border-slate-200 pt-3">
                       <div className="mb-2 flex items-center gap-1.5 text-[11px] font-bold text-slate-800">
                         <Globe className="h-3.5 w-3.5 text-emerald-600" />
@@ -340,7 +368,8 @@ export function TopHeader({
           )}
         </div>
 
-        {/* Sync button */}
+        {/* Sync button (admin) */}
+        {isAdmin && (
         <button
           type="button"
           onClick={onSyncNow}
@@ -352,6 +381,7 @@ export function TopHeader({
           <RefreshCw className={`h-4 w-4 ${isSyncing ? 'animate-spin' : ''}`} />
           <span className="hidden @6xl:inline">{isSyncing ? 'Syncing…' : 'Sync Live Portals'}</span>
         </button>
+        )}
       </div>
     </header>
   );

@@ -6,7 +6,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 
 let liveGzipCache: { key: string; body: Buffer } | null = null;
-import { IREPS_DIVISIONS, ManualTenderError, addManualIrepsTender, autoRefreshMinutes, fetchLiveOrCachedTenders, getFeedMeta, getPortalSyncs, ingestRelayedPortal, removeManualTender, replacePortalTenders, startAutoRefresh, triggerRefresh } from './server/scraper.ts';
+import { IREPS_DIVISIONS, ManualTenderError, addManualIrepsTender, autoRefreshMinutes, fetchLiveOrCachedTenders, getFeedMeta, getFreshness, getPortalSyncs, ingestMirroredPortal, ingestRelayedIreps, ingestRelayedPortal, removeManualTender, replacePortalTenders, startAutoRefresh, triggerRefresh } from './server/scraper.ts';
 
 // Portal dates without an explicit offset (e.g. CPPP "17-Dec-2026 03:00 PM") are IST.
 // Render/containers default to UTC, which would shift closing times by 5.5 hours.
@@ -15,10 +15,14 @@ import { analyzeTenderWithGemini } from './server/gemini.ts';
 import { EMPANELED_VENDORS } from './server/data/vendors.ts';
 import type { RfqDispatchRecord, Tender, TenderAIAnalysis } from './src/types/tender.ts';
 import { extractDocument, ExtractionError } from './server/docExtract.ts';
-import { cancelAssistedSync, getAssistedStatus, hasDisplay, startAssistedSync } from './server/irepsAssisted.ts';
+import { cancelAssistedSync, getAssistedStatus, startAssistedSync } from './server/irepsAssisted.ts';
 import { getNitDetails } from './server/nitFetch.ts';
 import { diagnosePortals } from './server/netDiag.ts';
-import { cancelPortalSync, getPortalSyncStatus, listGepnicPortals, startPortalSync } from './server/gepnicAssisted.ts';
+import { isAdmin, registerAdminRoutes, requireAdmin } from './server/admin.ts';
+import { getQueueStatus, skipCurrent, startQueue, stopQueue } from './server/syncQueue.ts';
+import { getMirrorStatus, pushToLive, startMirror } from './server/relayMirror.ts';
+import { cancelIrepsSession, getIrepsSession, irepsLogin, irepsOtp, irepsRefreshCaptcha, startIrepsSession } from './server/irepsSession.ts';
+import { cancelPortalSync, getPortalSyncStatus, listGepnicPortals, refreshPortalCaptcha, startPortalSync, submitPortalCaptcha } from './server/gepnicAssisted.ts';
 import { gepnicPortal } from './server/gepnicPortals.ts';
 import { mapGepnicRow } from './server/gepnicMap.ts';
 import type { ExtractRequestBody } from './src/types/documents.ts';
@@ -45,12 +49,14 @@ const rfqDispatchHistory: RfqDispatchRecord[] = [];
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1); // Render / reverse proxies: real client address for sign-in rate limiting
 
   app.disable('x-powered-by');
   // Default 1 MB JSON limit; document upload route below parses its own larger body.
   const smallJson = express.json({ limit: '1mb' });
   // Uploads with their own (larger) limits parse their bodies on the route itself
-  app.use((req, res, next) => (req.path === '/api/documents/extract' || req.path === '/api/portals/ingest' || req.path === '/api/tenders/relay' ? next() : smallJson(req, res, next)));
+  app.use((req, res, next) => (req.path === '/api/documents/extract' || req.path === '/api/portals/ingest' || req.path === '/api/tenders/relay' || req.path === '/api/ireps/relay' ? next() : smallJson(req, res, next)));
+  registerAdminRoutes(app);
 
   // Basic security headers compatible with iframe preview
   app.use((_req, res, next) => {
@@ -94,7 +100,7 @@ async function startServer() {
     res.json(Object.entries(IREPS_DIVISIONS).map(([code, d]) => ({ code, label: `${d.zone} · ${d.division}`, state: d.state })));
   });
 
-  app.post('/api/tenders/manual', async (req, res) => {
+  app.post('/api/tenders/manual', requireAdmin, async (req, res) => {
     try {
       const tender = await addManualIrepsTender(req.body ?? {});
       res.status(201).json({ tender });
@@ -108,7 +114,7 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/tenders/manual/:id', async (req, res) => {
+  app.delete('/api/tenders/manual/:id', requireAdmin, async (req, res) => {
     const id = String(req.params.id ?? '');
     if (!/^ireps-[a-z0-9]{1,80}$/.test(id)) {
       res.status(400).json({ error: 'Invalid tender id.' });
@@ -118,7 +124,7 @@ async function startServer() {
   });
 
   // Assisted IREPS sync: user logs in (CAPTCHA + OTP) in a visible browser; we import the result tables they open
-  app.post('/api/ireps/assisted-sync', (req, res) => {
+  app.post('/api/ireps/assisted-sync', requireAdmin, (req, res) => {
     const st = startAssistedSync(Number(req.body?.timeoutSec) || 120);
     res.status(st.errorCode === 'NO_DISPLAY' ? 409 : st.errorCode === 'BUSY' ? 409 : 202).json(st);
   });
@@ -126,27 +132,66 @@ async function startServer() {
     res.setHeader('Cache-Control', 'no-store');
     res.json(getAssistedStatus());
   });
-  app.post('/api/ireps/assisted-sync/cancel', async (_req, res) => {
+  app.post('/api/ireps/assisted-sync/cancel', requireAdmin, async (_req, res) => {
     res.json(await cancelAssistedSync());
   });
 
   // CAPTCHA-protected NIC portals (CPPP, etenders.gov.in, most states): assisted sync — a person types the
   // portal's CAPTCHA once in a visible browser, then the app pages through the full active list.
-  app.get('/api/portals', async (_req, res) => {
+  app.get('/api/portals', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ portals: listGepnicPortals(), syncs: await getPortalSyncs(), canSyncHere: hasDisplay(), status: getPortalSyncStatus() });
+    const admin = isAdmin(req);
+    res.json({ portals: listGepnicPortals(), syncs: await getPortalSyncs(), canSyncHere: admin, status: admin ? getPortalSyncStatus() : null });
   });
-  app.post('/api/portals/:code/sync', (req, res) => {
+  // Sync Center: run several CAPTCHA portals one after another (admin)
+  app.get('/api/sync/queue', requireAdmin, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(getQueueStatus());
+  });
+  app.post('/api/sync/queue', requireAdmin, (req, res) => res.json(startQueue(Array.isArray(req.body?.codes) ? req.body.codes.map(String) : [])));
+  app.post('/api/sync/queue/skip', requireAdmin, (_req, res) => res.json(skipCurrent()));
+  app.post('/api/sync/queue/stop', requireAdmin, async (_req, res) => res.json(await stopQueue()));
+  // Mirror to the live site (office PC → Render): status and "send now"
+  app.get('/api/relay/status', requireAdmin, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(getMirrorStatus());
+  });
+  app.post('/api/relay/push', requireAdmin, async (_req, res) => res.json(await pushToLive()));
+  // When each source was last updated (shown to everyone)
+  app.get('/api/freshness', async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ items: await getFreshness(listGepnicPortals()) });
+  });
+  app.post('/api/portals/:code/sync', requireAdmin, (req, res) => {
     const st = startPortalSync(String(req.params.code ?? ''));
-    res.status(st.errorCode === 'NO_DISPLAY' || st.errorCode === 'BUSY' ? 409 : st.errorCode === 'UNKNOWN_PORTAL' ? 404 : 202).json(st);
+    res.status(st.errorCode === 'BUSY' ? 409 : st.errorCode === 'UNKNOWN_PORTAL' ? 404 : 202).json(st);
   });
-  app.get('/api/portals/sync/status', (_req, res) => {
+  // The person's answer to the portal CAPTCHA shown in the app (or a request for a new picture)
+  app.post('/api/portals/sync/captcha', requireAdmin, (req, res) => {
+    res.json(req.body?.refresh ? refreshPortalCaptcha() : submitPortalCaptcha(String(req.body?.answer ?? '')));
+  });
+  app.get('/api/portals/sync/status', requireAdmin, (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.json(getPortalSyncStatus());
   });
-  app.post('/api/portals/sync/cancel', async (_req, res) => {
+  app.post('/api/portals/sync/cancel', requireAdmin, async (_req, res) => {
     res.json(await cancelPortalSync());
   });
+  // IREPS relay: tenders captured in an IREPS login session on the office PC
+  app.post('/api/ireps/relay', express.json({ limit: '40mb' }), async (req, res) => {
+    if (!tokenOk(req)) {
+      res.status(401).json({ error: 'Invalid or missing token (RELAY_TOKEN on the PC must equal REFRESH_TOKEN here).' });
+      return;
+    }
+    if (!Array.isArray(req.body?.tenders)) {
+      res.status(400).json({ error: 'Expected { tenders[] }.' });
+      return;
+    }
+    const result = await ingestRelayedIreps(req.body.tenders, typeof req.body?.syncedAt === 'string' ? req.body.syncedAt : undefined);
+    console.log(`[relay] received IREPS: +${result.added} new, ${result.updated} updated`);
+    res.json({ added: result.added, updated: result.updated });
+  });
+
   // Live-portal relay: the office PC scrapes a portal that blocks this server (AP) and sends the result here
   app.post('/api/tenders/relay', express.json({ limit: '40mb' }), async (req, res) => {
     if (!tokenOk(req)) {
@@ -174,6 +219,13 @@ async function startServer() {
       return;
     }
     const portal = gepnicPortal(String(req.body?.portalCode ?? ''));
+    // Mirror from the office PC: the portal's full stored list (already built tenders)
+    if (portal && Array.isArray(req.body?.tenders)) {
+      const result = await ingestMirroredPortal(portal.code, portal.jurisdiction, portal.state, req.body.tenders, req.body?.complete !== false, typeof req.body?.syncedAt === 'string' ? req.body.syncedAt : undefined);
+      console.log(`[mirror] received ${portal.code}: ${result.total} tenders (+${result.added} ~${result.updated} -${result.removed})`);
+      res.json(result);
+      return;
+    }
     const rows = req.body?.rows;
     if (!portal || !Array.isArray(rows) || rows.length > 100_000) {
       res.status(400).json({ error: 'Expected { portalCode, complete, rows[] } for a known portal.' });
@@ -184,6 +236,17 @@ async function startServer() {
     console.log(`[portal-sync] relay ${portal.code}: ${tenders.length} tenders (${rows.length} rows), +${result.added} ~${result.updated} -${result.removed}`);
     res.json(result);
   });
+
+  // IREPS with the login inside the app: CAPTCHA + mobile → OTP, then every results page (all of India)
+  app.post('/api/ireps/session/start', requireAdmin, (_req, res) => res.json(startIrepsSession()));
+  app.get('/api/ireps/session', requireAdmin, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(getIrepsSession());
+  });
+  app.post('/api/ireps/session/login', requireAdmin, (req, res) => res.json(irepsLogin(String(req.body?.mobile ?? ''), String(req.body?.captcha ?? ''))));
+  app.post('/api/ireps/session/otp', requireAdmin, (req, res) => res.json(irepsOtp(String(req.body?.otp ?? ''))));
+  app.post('/api/ireps/session/refresh', requireAdmin, (_req, res) => res.json(irepsRefreshCaptcha()));
+  app.post('/api/ireps/session/cancel', requireAdmin, async (_req, res) => res.json(await cancelIrepsSession()));
 
   // NIT reader: PQ parameters (minimum quantities, similar work, turnover, bid-capacity formula…) for one tender
   app.get('/api/tenders/:id/nit', async (req, res) => {
@@ -214,7 +277,8 @@ async function startServer() {
 
   app.get('/api/tenders/live', async (req, res) => {
     try {
-      const forceRefresh = req.query.refresh === 'true';
+      // Only admins can force an immediate re-scrape; clients get the scheduled feed
+      const forceRefresh = req.query.refresh === 'true' && isAdmin(req);
       const payload = await fetchLiveOrCachedTenders(forceRefresh);
       // ~3,500 tenders ≈ 4.7 MB JSON → ~0.3 MB gzipped. Cache the gzipped body per feed version/minute.
       if (/\bgzip\b/.test(String(req.headers['accept-encoding'] ?? ''))) {
@@ -438,6 +502,7 @@ async function startServer() {
     console.log(`PCMR Tender Intelligence server listening on http://0.0.0.0:${PORT}`);
     // Background portal scraping on a schedule (AUTO_REFRESH_MINUTES, default 15; 0 = off)
     void startAutoRefresh().catch((err) => console.error('[feed] Scheduler failed to start:', err));
+    startMirror();
   });
 }
 
