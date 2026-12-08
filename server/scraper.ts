@@ -923,7 +923,7 @@ async function scrapeLiveNicPortals(): Promise<Array<{
   try {
     browser = await launchChromium({ timeout: 20000 });
     // Hard stop for a hung portal; search pages have their own 45 s budget inside this
-    watchdog = setTimeout(() => { void browser?.close().catch(() => {}); }, 80000);
+    watchdog = setTimeout(() => { void browser?.close().catch(() => {}); }, 160000);
     const context = await browser.newContext({ ignoreHTTPSErrors: true, userAgent: CHROME_HEADERS['User-Agent'] });
     return await Promise.all(OFFICIAL_PORTALS.map(async (portal) => {
   const checkedAt = new Date().toISOString();
@@ -931,9 +931,15 @@ async function scrapeLiveNicPortals(): Promise<Array<{
   page.setDefaultTimeout(15000);
 
   try {
-    // NIC homepages are slow at times (and farther away from Render's Singapore region): 30 s, one retry
-    let response = await page.goto(portal.url, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => null);
-    if (!response || !response.ok()) response = await page.goto(portal.url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    // NIC homepages are heavy and slow from Render's Singapore region. Don't wait for the whole document:
+    // continue as soon as the server answers and the session form (all the scraper needs) has arrived.
+    const open = async (timeout: number) => {
+      const r = await page.goto(portal.url, { waitUntil: 'commit', timeout });
+      await page.waitForSelector(portal.jurisdiction === 'CENTRAL' ? 'table' : 'form[name=loginForm]', { state: 'attached', timeout }).catch(() => {});
+      return r;
+    };
+    let response = await open(35000).catch(() => null);
+    if (!response || !response.ok()) response = await open(45000);
 
     if (!response || !response.ok()) {
       return {
@@ -1081,7 +1087,7 @@ const CACHE_TTL_MS = 180_000;
 /** "Sync Live Portals" clicks closer together than this reuse the running / latest sync (protects the portals). */
 const MIN_FORCED_GAP_MS = 120_000;
 /** Hard limit for one full scrape (browser + all portals + grounding). */
-const SCRAPE_TIMEOUT_MS = 100_000;
+const SCRAPE_TIMEOUT_MS = 180_000;
 
 export function autoRefreshMinutes(): number {
   const raw = process.env.AUTO_REFRESH_MINUTES;
@@ -1201,6 +1207,9 @@ export async function startAutoRefresh(): Promise<void> {
 
   const nextDelay = () => {
     const f = state.consecutiveFailures;
+    // A state portal (TS / AP) missed this run while the other worked → try again sooner
+    const statePortalDown = state.response?.portals.some((p) => (p.jurisdiction === 'TS' || p.jurisdiction === 'AP') && p.status !== 'live');
+    if (f === 0 && statePortalDown) return Math.min(5 * 60_000, base);
     if (f === 0) return base + (Math.random() - 0.5) * 0.2 * base; // ±10% jitter
     if (f === 1) return Math.min(5 * 60_000, base); // quick retry after a transient failure
     return Math.min(base * 2 ** (f - 1), 60 * 60_000); // back off when portals keep failing
@@ -1209,7 +1218,8 @@ export async function startAutoRefresh(): Promise<void> {
   const tick = async () => {
     const lastAttempt = state.lastAttemptAt ? Date.parse(state.lastAttemptAt) : 0;
     // An external / manual sync ran recently — don't hammer the portals.
-    if (Date.now() - lastAttempt < base / 2 && state.consecutiveFailures === 0) {
+    const retrying = state.response?.portals.some((p) => (p.jurisdiction === 'TS' || p.jurisdiction === 'AP') && p.status !== 'live');
+    if (Date.now() - lastAttempt < base / 2 && state.consecutiveFailures === 0 && !retrying) {
       schedule(base - (Date.now() - lastAttempt));
       return;
     }
