@@ -17,6 +17,7 @@ import type { RfqDispatchRecord, Tender, TenderAIAnalysis } from './src/types/te
 import { extractDocument, ExtractionError } from './server/docExtract.ts';
 import { cancelAssistedSync, getAssistedStatus, startAssistedSync } from './server/irepsAssisted.ts';
 import { getNitDetails } from './server/nitFetch.ts';
+import { diagnosePortals } from './server/netDiag.ts';
 import type { ExtractRequestBody } from './src/types/documents.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -70,6 +71,12 @@ async function startServer() {
     const minAgeMinutes = Math.max(5, Math.min(autoRefreshMinutes() || 15, 15) - 1);
     const result = await triggerRefresh(minAgeMinutes * 60_000);
     res.json(result);
+  });
+
+  // Network diagnostics: can this host reach the portals at all? (DNS → TCP → TLS → HTTP, no browser)
+  app.get('/api/diagnostics/portals', async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await diagnosePortals());
   });
 
   // IREPS: search is CAPTCHA + OTP gated, so estimators add the railway tenders they pursue

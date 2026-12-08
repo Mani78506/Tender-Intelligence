@@ -11,6 +11,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import * as cheerio from 'cheerio';
 import { acquireBrowserSlot, launchChromium } from './browser.ts';
+import { proxyFor } from './proxy.ts';
 import { GoogleGenAI, Type } from '@google/genai';
 import type { Tender } from '../src/types/tender.ts';
 import type { NitDetails, NitQuantity } from '../src/types/nit.ts';
@@ -132,7 +133,8 @@ async function readNit(tender: Tender): Promise<NitDetails> {
   const release = await acquireBrowserSlot();
   try {
     browser = await launchChromium();
-    const ctx = await browser.newContext({ ignoreHTTPSErrors: true, acceptDownloads: true, userAgent: UA });
+    const proxy = proxyFor(tender.jurisdiction);
+    const ctx = await browser.newContext({ ignoreHTTPSErrors: true, acceptDownloads: true, userAgent: UA, ...(proxy ? { proxy } : {}) });
     const page = await ctx.newPage();
     page.setDefaultTimeout(30_000);
     await page.goto(PORTAL_URL[tender.jurisdiction], { waitUntil: 'domcontentloaded', timeout: 40_000 });

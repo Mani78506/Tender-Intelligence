@@ -32,6 +32,12 @@ services:
         value: Asia/Kolkata
       - key: DATA_DIR
         value: /var/data
+      # AP eProcurement does not answer Render's Singapore servers. Route it through an Indian proxy:
+      #   http://user:password@<indian-server-ip>:8888   (see docs: tinyproxy on a Mumbai/Bangalore VM)
+      - key: PORTAL_PROXY
+        sync: false
+      - key: PORTAL_PROXY_FOR # portals sent through the proxy (comma list: TS, AP, CENTRAL, IREPS or ALL)
+        value: AP
       - key: REFRESH_TOKEN # secret for /api/tenders/refresh (external pinger / Render cron)
         generateValue: true
     disk:

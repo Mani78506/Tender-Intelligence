@@ -1,6 +1,7 @@
 import * as cheerio from 'cheerio';
 import { type Page } from 'playwright';
 import { acquireBrowserSlot, launchChromium } from './browser.ts';
+import { proxyFor, proxySummary } from './proxy.ts';
 import { GoogleGenAI } from '@google/genai';
 import type {
   FeedMeta,
@@ -924,10 +925,18 @@ async function scrapeLiveNicPortals(): Promise<Array<{
     browser = await launchChromium({ timeout: 20000 });
     // Hard stop for a hung portal; search pages have their own 45 s budget inside this
     watchdog = setTimeout(() => { void browser?.close().catch(() => {}); }, 160000);
-    const context = await browser.newContext({ ignoreHTTPSErrors: true, userAgent: CHROME_HEADERS['User-Agent'] });
+    // Direct context for most portals; portals listed in PORTAL_PROXY_FOR get their own context through the Indian proxy
+    const contexts = new Map<string, Promise<Awaited<ReturnType<typeof browser.newContext>>>>();
+    const contextFor = (jurisdiction: string) => {
+      const proxy = proxyFor(jurisdiction);
+      const key = proxy ? 'proxy' : 'direct';
+      if (!contexts.has(key)) contexts.set(key, browser!.newContext({ ignoreHTTPSErrors: true, userAgent: CHROME_HEADERS['User-Agent'], ...(proxy ? { proxy } : {}) }));
+      return contexts.get(key)!;
+    };
     return await Promise.all(OFFICIAL_PORTALS.map(async (portal) => {
   const checkedAt = new Date().toISOString();
-  const page = await context.newPage();
+  const viaProxy = Boolean(proxyFor(portal.jurisdiction));
+  const page = await (await contextFor(portal.jurisdiction)).newPage();
   page.setDefaultTimeout(15000);
 
   try {
@@ -1009,7 +1018,7 @@ async function scrapeLiveNicPortals(): Promise<Array<{
           domain: portal.domain,
           status: 'live',
           fetchedCount: liveTenders.length,
-          note: `${coverageNote || `${liveTenders.length} portal listings.`} ${verifiedDetails} detail pages verified.`,
+          note: `${coverageNote || `${liveTenders.length} portal listings.`} ${verifiedDetails} detail pages verified.${viaProxy ? ' Fetched via the Indian portal proxy.' : ''}`,
           checkedAt,
           complete,
         },
@@ -1041,7 +1050,7 @@ async function scrapeLiveNicPortals(): Promise<Array<{
         domain: portal.domain,
         status: 'fallback',
         fetchedCount: 0,
-        note: `Browser request failed: ${err instanceof Error ? err.message.split('\n')[0].slice(0, 180) : 'unknown error'}`,
+        note: `Browser request failed${viaProxy ? ' (via portal proxy)' : ''}: ${err instanceof Error ? err.message.split('\n')[0].slice(0, 180) : 'unknown error'}`,
         checkedAt,
       },
       liveTenders: [],
@@ -1231,6 +1240,7 @@ export async function startAutoRefresh(): Promise<void> {
   const age = Date.now() - lastSuccess;
   // Fresh snapshot on disk → wait out the remainder of the interval; otherwise sync shortly after boot.
   schedule(state.response && age < base ? base - age : 5_000);
+  console.log(`[feed] ${proxySummary()}`);
   console.log(`[feed] Automatic refresh every ${minutes} min · snapshot dir ${dataDir()} · first sync ${new Date(nextSyncAt!).toISOString()}`);
 }
 
