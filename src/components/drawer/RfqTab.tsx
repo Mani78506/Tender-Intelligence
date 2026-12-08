@@ -22,7 +22,8 @@ interface Props {
 }
 
 export function RfqTab({ tender, vendors, analysis, onRfqDispatched, onViewRfqLog, onNotify, onMatchedCount }: Props) {
-  const [hub, setHub] = useState<Hub>(tender.locationState);
+  const hubFor = (state: string): Hub => (state === 'Telangana' || state === 'Andhra Pradesh' ? state : 'BOTH');
+  const [hub, setHub] = useState<Hub>(hubFor(tender.locationState));
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [channel, setChannel] = useState<'whatsapp' | 'email' | 'both'>('both');
   const [message, setMessage] = useState('');
@@ -31,7 +32,7 @@ export function RfqTab({ tender, vendors, analysis, onRfqDispatched, onViewRfqLo
   const [lastDispatch, setLastDispatch] = useState<RfqDispatchRecord | null>(null);
 
   useEffect(() => {
-    setHub(tender.locationState);
+    setHub(hubFor(tender.locationState));
     setLastDispatch(null);
     setError(null);
   }, [tender.id]); // eslint-disable-line react-hooks/exhaustive-deps

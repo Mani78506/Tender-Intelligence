@@ -45,6 +45,8 @@ const CATEGORY_KEYWORDS: Record<TenderCategory, RegExp> = {
   'Water & UGD': /\b(water|ugd|sewer|sewage|sewerage|stp|wtp|pipe ?line|pipeline|reservoir|elsr|drinking|supply)\b/i,
   'Drains & Roads': /\b(drains?|drainage|swd|storm|nala|culverts?|roads?|cc road|bt road)\b/i,
   'Buildings & Interiors': /\b(buildings?|interiors?|hostel|school|hospital|quarters|office|complex|block)\b/i,
+  // Never matches: supplies / services are not "similar work" for a civil contractor
+  Other: /(?!)/,
 };
 
 export function isSimilarWork(cert: Certificate, category: TenderCategory): boolean {

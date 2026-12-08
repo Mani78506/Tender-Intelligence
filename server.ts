@@ -6,7 +6,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 
 let liveGzipCache: { key: string; body: Buffer } | null = null;
-import { IREPS_DIVISIONS, ManualTenderError, addManualIrepsTender, autoRefreshMinutes, fetchLiveOrCachedTenders, getFeedMeta, removeManualTender, startAutoRefresh, triggerRefresh } from './server/scraper.ts';
+import { IREPS_DIVISIONS, ManualTenderError, addManualIrepsTender, autoRefreshMinutes, fetchLiveOrCachedTenders, getFeedMeta, getPortalSyncs, ingestRelayedPortal, removeManualTender, replacePortalTenders, startAutoRefresh, triggerRefresh } from './server/scraper.ts';
 
 // Portal dates without an explicit offset (e.g. CPPP "17-Dec-2026 03:00 PM") are IST.
 // Render/containers default to UTC, which would shift closing times by 5.5 hours.
@@ -15,15 +15,28 @@ import { analyzeTenderWithGemini } from './server/gemini.ts';
 import { EMPANELED_VENDORS } from './server/data/vendors.ts';
 import type { RfqDispatchRecord, Tender, TenderAIAnalysis } from './src/types/tender.ts';
 import { extractDocument, ExtractionError } from './server/docExtract.ts';
-import { cancelAssistedSync, getAssistedStatus, startAssistedSync } from './server/irepsAssisted.ts';
+import { cancelAssistedSync, getAssistedStatus, hasDisplay, startAssistedSync } from './server/irepsAssisted.ts';
 import { getNitDetails } from './server/nitFetch.ts';
 import { diagnosePortals } from './server/netDiag.ts';
+import { cancelPortalSync, getPortalSyncStatus, listGepnicPortals, startPortalSync } from './server/gepnicAssisted.ts';
+import { gepnicPortal } from './server/gepnicPortals.ts';
+import { mapGepnicRow } from './server/gepnicMap.ts';
 import type { ExtractRequestBody } from './src/types/documents.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
+
+/** REFRESH_TOKEN via ?token=… or "Authorization: Bearer …" (constant-time compare). */
+function tokenOk(req: express.Request): boolean {
+  const expected = process.env.REFRESH_TOKEN?.trim();
+  if (!expected) return false;
+  const given = String(req.query.token ?? '') || String(req.headers.authorization ?? '').replace(/^Bearer\s+/i, '');
+  const a = Buffer.from(given);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
 const isProduction = process.env.NODE_ENV === 'production';
 
 // In-memory caches for session efficiency
@@ -36,7 +49,8 @@ async function startServer() {
   app.disable('x-powered-by');
   // Default 1 MB JSON limit; document upload route below parses its own larger body.
   const smallJson = express.json({ limit: '1mb' });
-  app.use((req, res, next) => (req.path === '/api/documents/extract' ? next() : smallJson(req, res, next)));
+  // Uploads with their own (larger) limits parse their bodies on the route itself
+  app.use((req, res, next) => (req.path === '/api/documents/extract' || req.path === '/api/portals/ingest' || req.path === '/api/tenders/relay' ? next() : smallJson(req, res, next)));
 
   // Basic security headers compatible with iframe preview
   app.use((_req, res, next) => {
@@ -55,15 +69,11 @@ async function startServer() {
   // External refresh trigger for Render Cron Jobs / uptime pingers (also keeps free instances awake).
   // Requires REFRESH_TOKEN; pass it as ?token=… or "Authorization: Bearer …".
   app.all('/api/tenders/refresh', async (req, res) => {
-    const expected = process.env.REFRESH_TOKEN?.trim();
-    if (!expected) {
+    if (!process.env.REFRESH_TOKEN?.trim()) {
       res.status(404).json({ error: 'External refresh is not enabled (set REFRESH_TOKEN).' });
       return;
     }
-    const given = String(req.query.token ?? '') || String(req.headers.authorization ?? '').replace(/^Bearer\s+/i, '');
-    const a = Buffer.from(given);
-    const b = Buffer.from(expected);
-    if (a.length !== b.length || !timingSafeEqual(a, b)) {
+    if (!tokenOk(req)) {
       res.status(401).json({ error: 'Invalid refresh token.' });
       return;
     }
@@ -118,6 +128,61 @@ async function startServer() {
   });
   app.post('/api/ireps/assisted-sync/cancel', async (_req, res) => {
     res.json(await cancelAssistedSync());
+  });
+
+  // CAPTCHA-protected NIC portals (CPPP, etenders.gov.in, most states): assisted sync — a person types the
+  // portal's CAPTCHA once in a visible browser, then the app pages through the full active list.
+  app.get('/api/portals', async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ portals: listGepnicPortals(), syncs: await getPortalSyncs(), canSyncHere: hasDisplay(), status: getPortalSyncStatus() });
+  });
+  app.post('/api/portals/:code/sync', (req, res) => {
+    const st = startPortalSync(String(req.params.code ?? ''));
+    res.status(st.errorCode === 'NO_DISPLAY' || st.errorCode === 'BUSY' ? 409 : st.errorCode === 'UNKNOWN_PORTAL' ? 404 : 202).json(st);
+  });
+  app.get('/api/portals/sync/status', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(getPortalSyncStatus());
+  });
+  app.post('/api/portals/sync/cancel', async (_req, res) => {
+    res.json(await cancelPortalSync());
+  });
+  // Live-portal relay: the office PC scrapes a portal that blocks this server (AP) and sends the result here
+  app.post('/api/tenders/relay', express.json({ limit: '40mb' }), async (req, res) => {
+    if (!tokenOk(req)) {
+      res.status(401).json({ error: 'Invalid or missing token (RELAY_TOKEN on the PC must equal REFRESH_TOKEN here).' });
+      return;
+    }
+    const { jurisdiction, note, complete, tenders } = req.body ?? {};
+    if (typeof jurisdiction !== 'string' || !Array.isArray(tenders)) {
+      res.status(400).json({ error: 'Expected { jurisdiction, note, complete, tenders[] }.' });
+      return;
+    }
+    try {
+      const result = await ingestRelayedPortal(jurisdiction.toUpperCase(), typeof note === 'string' ? note : '', complete !== false, tenders);
+      console.log(`[relay] received ${jurisdiction}: ${result.stored} tenders (+${result.added} new)`);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Relay rejected.' });
+    }
+  });
+
+  // Relay: an office PC that ran a portal sync sends the raw portal rows here (Bearer REFRESH_TOKEN; gzip OK)
+  app.post('/api/portals/ingest', express.json({ limit: '80mb' }), async (req, res) => {
+    if (!tokenOk(req)) {
+      res.status(401).json({ error: 'Invalid or missing token (set REFRESH_TOKEN here and the same value as RELAY_TOKEN on the PC).' });
+      return;
+    }
+    const portal = gepnicPortal(String(req.body?.portalCode ?? ''));
+    const rows = req.body?.rows;
+    if (!portal || !Array.isArray(rows) || rows.length > 100_000) {
+      res.status(400).json({ error: 'Expected { portalCode, complete, rows[] } for a known portal.' });
+      return;
+    }
+    const tenders = rows.filter((r): r is Record<string, unknown> => !!r && typeof r === 'object' && !Array.isArray(r)).map((r) => mapGepnicRow(portal, r)).filter((t): t is NonNullable<typeof t> => t !== null);
+    const result = await replacePortalTenders(portal.code, tenders, req.body?.complete === true, 'relay');
+    console.log(`[portal-sync] relay ${portal.code}: ${tenders.length} tenders (${rows.length} rows), +${result.added} ~${result.updated} -${result.removed}`);
+    res.json(result);
   });
 
   // NIT reader: PQ parameters (minimum quantities, similar work, turnover, bid-capacity formula…) for one tender
@@ -302,7 +367,7 @@ async function startServer() {
         tenderNumber: tender?.tenderNumber ?? body.tenderId,
         tenderTitle: tender?.title ?? 'Direct Vendor Rate Inquiry',
         district: tender?.district ?? matchedVendors[0].district,
-        state: tender?.locationState ?? matchedVendors[0].state,
+        state: tender?.locationState === 'Telangana' || tender?.locationState === 'Andhra Pradesh' ? tender.locationState : matchedVendors[0].state,
         channel,
         vendors: matchedVendors.map((v) => ({
           id: v.id,

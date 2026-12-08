@@ -79,7 +79,7 @@ export function ShortlistedView({
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
           <div className="divide-y divide-slate-100">
             {tenders.map((tender) => {
-              const jMeta = getJurisdictionMeta(tender.jurisdiction);
+              const jMeta = getJurisdictionMeta(tender.jurisdiction, tender.locationState);
               const eMeta = getEligibilityMeta(tender.eligibility);
               return (
                 <div

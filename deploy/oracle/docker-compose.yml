@@ -1,0 +1,42 @@
+# PCMR Tender Intelligence on an Oracle Cloud "Always Free" server in India (Mumbai / Hyderabad).
+#   app   — the same Dockerfile Render uses (scraper + scheduler + web app)
+#   caddy — HTTPS in front of it (free certificate, renewed automatically)
+services:
+  app:
+    build:
+      context: ../..
+    restart: unless-stopped
+    env_file: ../../.env
+    environment:
+      PORT: "10000"
+      DATA_DIR: /data
+      TZ: Asia/Kolkata
+      AUTO_REFRESH_MINUTES: "15"
+      # The server is in India, so AP is scraped directly (no relay / proxy needed)
+      RELAYED_PORTALS: ""
+      MAX_BROWSERS: "2"
+    volumes:
+      - tender-data:/data
+    shm_size: "1gb" # Chromium needs more shared memory than Docker's 64 MB default
+    expose:
+      - "10000"
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on:
+      - app
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:?set SITE_ADDRESS (setup.sh does this)}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  tender-data:
+  caddy-data:
+  caddy-config:

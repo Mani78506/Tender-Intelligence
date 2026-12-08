@@ -10,6 +10,7 @@ import {
   getCountdownMeta,
   hasPublishedValue,
   getJurisdictionMeta,
+  portalLinkHelp,
 } from '../utils/formatters';
 
 export type SortOption = 'BEST_MATCH' | 'NEWEST' | 'MATCH_DESC' | 'CLOSING_ASC' | 'VALUE_DESC' | 'VALUE_ASC';
@@ -59,6 +60,7 @@ const STATE_PILL: Record<Tender['jurisdiction'], string> = {
   AP: 'bg-sky-50 text-sky-700 ring-sky-200',
   CENTRAL: 'bg-indigo-50 text-indigo-700 ring-indigo-200',
   IREPS: 'bg-indigo-600 text-white ring-indigo-700',
+  STATE: 'bg-amber-50 text-amber-800 ring-amber-200',
 };
 
 const PAGE = 60;
@@ -292,7 +294,7 @@ const TenderRow = memo(function TenderRow({
   const closing = formatClosingParts(tender.closingDate);
   const countdown = getCountdownMeta(tender.daysRemaining);
   const amount = formatTenderAmount(tender.estimatedValueCr);
-  const stateCode = getJurisdictionMeta(tender.jurisdiction).code;
+  const stateCode = getJurisdictionMeta(tender.jurisdiction, tender.locationState).code;
 
   return (
     <tr
@@ -301,7 +303,11 @@ const TenderRow = memo(function TenderRow({
     >
       <td className={TD}>
         <div className="flex min-w-0 items-center gap-1.5">
-          <span className="truncate font-mono text-[12px] font-semibold text-slate-900" title={tender.tenderNumber}>
+          {/* NIC IDs like 2026_TNRD_123456_1 are long: wrap at underscores instead of cutting them off */}
+          <span
+            className={`font-mono font-semibold text-slate-900 ${tender.tenderNumber.length > 12 ? 'break-all text-[11px] leading-tight' : 'truncate text-[12px]'}`}
+            title={tender.tenderNumber}
+          >
             <Highlight text={tender.tenderNumber} words={highlight} />
           </span>
         </div>
@@ -334,7 +340,11 @@ const TenderRow = memo(function TenderRow({
               href={url}
               target="_blank"
               rel="noopener noreferrer"
-              onClick={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                portalLinkHelp(tender).onOpen?.();
+              }}
+              title={portalLinkHelp(tender).title}
               className="ml-1.5 inline-flex items-center gap-0.5 whitespace-nowrap align-baseline text-[11px] font-medium text-indigo-600 hover:text-indigo-800 hover:underline"
             >
               Portal

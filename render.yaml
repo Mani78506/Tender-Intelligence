@@ -32,7 +32,11 @@ services:
         value: Asia/Kolkata
       - key: DATA_DIR
         value: /var/data
-      # AP eProcurement does not answer Render's Singapore servers. Route it through an Indian proxy:
+      # AP eProcurement does not answer Render's (Singapore) servers. Render skips it; an office PC in India
+      # running the app with RELAY_URL + RELAY_TOKEN (= REFRESH_TOKEN) scrapes AP and relays it here.
+      - key: RELAYED_PORTALS
+        value: AP
+      # Alternative to the relay: route AP through an Indian proxy:
       #   http://user:password@<indian-server-ip>:8888   (see docs: tinyproxy on a Mumbai/Bangalore VM)
       - key: PORTAL_PROXY
         sync: false

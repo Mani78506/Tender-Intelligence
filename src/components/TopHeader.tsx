@@ -15,6 +15,7 @@ import type {
   WorkspaceTab,
 } from '../types/tender';
 import { formatSyncTime } from '../utils/formatters';
+import { PortalSyncPanel } from './PortalSyncPanel';
 
 interface TopHeaderProps {
   stateScope: StateScopeFilter;
@@ -34,6 +35,8 @@ interface TopHeaderProps {
   onSyncNow: () => void;
   onOpenMobileMenu: () => void;
   tabCounts: Record<WorkspaceTab, number>;
+  /** Other states' portals in the feed, with tender counts. */
+  otherStates: Array<{ name: string; count: number }>;
   valueBand: ValueBand;
   valueBandCounts: Record<ValueBand, number>;
   onValueBandChange: (band: ValueBand) => void;
@@ -42,13 +45,15 @@ interface TopHeaderProps {
   feedMeta: FeedMeta | null;
   alertMode: AlertMode;
   onAlertModeChange: (mode: AlertMode) => void;
+  /** A CAPTCHA-portal sync finished — reload the tender list. */
+  onPortalImported: () => void;
 }
 
 const STATE_OPTIONS: Array<{ value: StateScopeFilter; label: string; short: string; hint: string; divider?: boolean }> = [
-  { value: 'ALL', label: 'All states', short: 'All states', hint: 'Telangana + Andhra Pradesh + Central' },
+  { value: 'ALL', label: 'All portals', short: 'All portals', hint: 'Every state, central and railway portal' },
   { value: 'TS', label: 'Telangana', short: 'Telangana', hint: 'tender.telangana.gov.in' },
   { value: 'AP', label: 'Andhra Pradesh', short: 'Andhra Pradesh', hint: 'tender.apeprocurement.gov.in' },
-  { value: 'CENTRAL', label: 'Central / PSU', short: 'Central', hint: 'CPPP · eprocure.gov.in' },
+  { value: 'CENTRAL', label: 'Central / PSU / Banks', short: 'Central', hint: 'CPPP · etenders.gov.in (ministries, PSUs, banks, BARC)' },
   { value: 'IREPS', label: 'IREPS (Railways)', short: 'IREPS', hint: 'Indian Railways · SCR / Waltair — added by estimators', divider: true },
 ];
 
@@ -66,11 +71,12 @@ const DOMAIN_OPTIONS: DropdownOption<'ALL' | TenderCategory>[] = [
   { value: 'Water & UGD', label: 'Water & UGD', hint: 'Water supply, UGD, WTP / STP' },
   { value: 'Drains & Roads', label: 'Drains & Roads', hint: 'SWD, drains, CC / BT roads' },
   { value: 'Buildings & Interiors', label: 'Buildings & Interiors', hint: 'Buildings, halls, interiors' },
+  { value: 'Other', label: 'Other / supplies', hint: 'Goods, services and non-civil works' },
 ];
 
 export function TopHeader({
-  stateScope, onChangeStateScope, searchQuery, searchPending, resultCount, onSearchChange, syncMode, syncLabel, lastSyncedAt, portals,
-  groundingSources, isSyncing, onSyncNow, onOpenMobileMenu, tabCounts, valueBand, valueBandCounts, onValueBandChange, categoryFilter, onCategoryChange, feedMeta, alertMode, onAlertModeChange,
+  stateScope, onChangeStateScope, otherStates, searchQuery, searchPending, resultCount, onSearchChange, syncMode, syncLabel, lastSyncedAt, portals,
+  groundingSources, isSyncing, onSyncNow, onOpenMobileMenu, tabCounts, valueBand, valueBandCounts, onValueBandChange, categoryFilter, onCategoryChange, feedMeta, alertMode, onAlertModeChange, onPortalImported,
 }: TopHeaderProps) {
   const [showPortalPopover, setShowPortalPopover] = useState(false);
   const popoverRef = useRef<HTMLDivElement>(null);
@@ -129,7 +135,15 @@ export function TopHeader({
           defaultValue="ALL"
           menuWidth={250}
           onChange={onChangeStateScope}
-          options={STATE_OPTIONS.map((o) => ({ ...o, count: o.value === 'ALL' ? tabCounts.ALL : tabCounts[o.value] }))}
+          options={[
+            ...STATE_OPTIONS.map((o) => ({ ...o, count: tabCounts[o.value as WorkspaceTab] ?? 0 })),
+            ...(otherStates.length
+              ? [
+                  { value: 'STATE' as StateScopeFilter, label: 'All other states', short: 'Other states', hint: `${otherStates.length} state portal${otherStates.length > 1 ? 's' : ''}`, count: otherStates.reduce((a, s) => a + s.count, 0) },
+                  ...otherStates.map((st) => ({ value: `STATE:${st.name}` as StateScopeFilter, label: st.name, short: st.name, hint: 'State eProcurement portal', count: st.count })),
+                ]
+              : []),
+          ]}
           className="max-w-[220px] @max-4xl:[&_.dd-count]:hidden"
         />
         <Dropdown
@@ -292,6 +306,9 @@ export function TopHeader({
                         </span>
                       </div>
                     ))}
+                  </div>
+                  <div className="mt-3 border-t border-slate-200 pt-3">
+                    <PortalSyncPanel onImported={onPortalImported} />
                   </div>
                   {groundingSources.length > 0 && (
                     <div className="mt-3 border-t border-slate-200 pt-3">

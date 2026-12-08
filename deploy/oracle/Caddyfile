@@ -1,0 +1,6 @@
+# HTTPS for the app. SITE_ADDRESS is your domain, or <server-ip>.sslip.io when you have no domain
+# (setup.sh fills it in). Caddy gets and renews the certificate automatically.
+{$SITE_ADDRESS} {
+	encode gzip
+	reverse_proxy app:10000
+}

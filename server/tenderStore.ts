@@ -39,6 +39,29 @@ export interface FeedState {
   track: Record<string, TenderTrack>;
   /** Tenders entered by estimators from portals that cannot be scraped (IREPS). Never touched by scrapes. */
   manual: Tender[];
+  /** Last assisted (CAPTCHA) sync per GePNIC portal code. */
+  portalSyncs?: Record<string, PortalSyncRecord>;
+  /** Portals scraped by an office PC and relayed here (e.g. AP, which blocks foreign servers). */
+  relayed?: Record<string, RelayedPortal>;
+}
+
+export interface RelayedPortal {
+  at: string;
+  /** The PC's own portal status note for that scrape. */
+  note: string;
+  tenders: Tender[];
+}
+
+/** Relayed data older than this is shown as "not refreshed" (PC off / offline). */
+export const RELAY_FRESH_MS = 90 * 60_000;
+
+export interface PortalSyncRecord {
+  at: string;
+  count: number;
+  /** True when every page of the portal's active list was collected. */
+  complete: boolean;
+  /** Where the sync ran ("this server" or a relay). */
+  via: 'local' | 'relay';
 }
 
 const SNAPSHOT_FILE = 'tender-feed.json';
@@ -205,14 +228,19 @@ export function markFailure(state: FeedState, message: string): FeedState {
 export function decorate(state: FeedState): Tender[] {
   const now = Date.now();
   const baseline = Date.parse(state.baselineAt);
-  const manual = (state.manual ?? []).map((t) => ({ ...t, isNew: now - Date.parse(t.firstSeenAt ?? '') < NEW_WINDOW_MS }));
-  return [...(state.response?.tenders ?? []), ...manual]
+  // A portal's first import is its baseline: those tenders are not "new" (only later additions are)
+  const manual = (state.manual ?? []).map((t) => ({ ...t, isNew: !t.baseline && now - Date.parse(t.firstSeenAt ?? '') < NEW_WINDOW_MS }));
+  // Relayed portals replace whatever this server scraped for that jurisdiction
+  const relayed = Object.entries(state.relayed ?? {});
+  const relayedJur = new Set(relayed.map(([j]) => j));
+  const own = (state.response?.tenders ?? []).filter((t) => !relayedJur.has(t.jurisdiction));
+  return [...own, ...relayed.flatMap(([, r]) => r.tenders), ...manual]
     .filter((t) => isOpen(t, now))
     .map((t) => {
       const tr = state.track[t.id];
       const first = tr ? Date.parse(tr.firstSeenAt) : NaN;
       const changedAt = tr?.closingChangedAt ? Date.parse(tr.closingChangedAt) : NaN;
-      if (t.sourceMode === 'manual' || t.sourceMode === 'ireps_session') {
+      if (t.sourceMode === 'manual' || t.sourceMode === 'ireps_session' || t.sourceMode === 'portal_session') {
         const changedAt = t.closingDateChangedAt ? Date.parse(t.closingDateChangedAt) : NaN;
         return { ...t, daysRemaining: daysLeft(t.closingDate, now), dateRevised: Number.isFinite(changedAt) && now - changedAt < REVISED_WINDOW_MS };
       }

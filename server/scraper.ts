@@ -15,7 +15,7 @@ import type {
 } from '../src/types/tender.ts';
 import { buildSeedTenders, classifyEligibility } from './data/tenders.ts';
 import { GEMINI_MODEL } from './geminiConfig.ts';
-import { dataDir, decorate, emptyState, loadState, markFailure, mergeScrape, saveState, type FeedState } from './tenderStore.ts';
+import { RELAY_FRESH_MS, dataDir, decorate, emptyState, loadState, markFailure, mergeScrape, saveState, type FeedState } from './tenderStore.ts';
 
 interface PortalDefinition {
   name: string;
@@ -144,18 +144,26 @@ function buildOfficialSearchFallbackUrl(tenderNumber: string, authority: string,
   return `https://www.google.com/search?q=${query}`;
 }
 
-function inferCategory(text: string): TenderCategory {
+export function inferCategory(text: string): TenderCategory {
   const lower = text.toLowerCase();
   if (/(interior|building|office|quarters|block|substation|cleanroom|facade|hospital|school|hostel|complex|annex)/.test(lower)) {
     return 'Buildings & Interiors';
   }
-  if (/(storm|swd|nala|road|crash barrier|culvert|port|berth|apron|highway|bridge|canal|flyover|bt road|cc road)/.test(lower)) {
+  if (/(storm|swd|nala|road|crash barrier|culvert|port|berth|apron|highway|bridge|canal|flyover|bt road|cc road|drain)/.test(lower)) {
     return 'Drains & Roads';
   }
-  return 'Water & UGD';
+  if (/(water|ugd|sewer|sewage|stp|wtp|pipe ?line|reservoir|elsr|summer storage|borewell|bore well|sump|pumping|pump house|tank|irrigation|lift scheme)/.test(lower)) {
+    return 'Water & UGD';
+  }
+  // Generic civil works stay in PCMR's world; supplies / services / everything else is "Other"
+  if (/(construction|civil|compound wall|retaining wall|renovation|repairs? to|earth ?work|concrete|rcc|masonry|plastering|flooring)/.test(lower)) {
+    return 'Buildings & Interiors';
+  }
+  return 'Other';
 }
 
-function inferDefaultMaterials(category: TenderCategory): string[] {
+export function inferDefaultMaterials(category: TenderCategory): string[] {
+  if (category === 'Other') return [];
   if (category === 'Buildings & Interiors') {
     return ['OPC 53 Grade Cement (IS 269)', 'Fe 500D TMT Steel (IS 1786)', 'AAC Blocks & Structural Glazing', 'MEP & Turnkey Interior Fit-out'];
   }
@@ -169,7 +177,7 @@ export function computePcmrMatchScore(params: {
   title: string;
   authority: string;
   district: string;
-  locationState: 'Telangana' | 'Andhra Pradesh';
+  locationState: string;
   estimatedValueCr: number;
   category: TenderCategory;
 }): number {
@@ -942,6 +950,13 @@ async function scrapeLiveNicPortals(): Promise<Array<{
     };
     return await Promise.all(OFFICIAL_PORTALS.map(async (portal) => {
   const checkedAt = new Date().toISOString();
+  if (relayedPortals().has(portal.jurisdiction)) {
+    // This server is blocked by the portal (e.g. AP blocks foreign servers): an office PC scrapes it and relays it here
+    return {
+      status: { portal: portal.name, jurisdiction: portal.jurisdiction, domain: portal.domain, status: 'fallback' as const, fetchedCount: 0, checkedAt, relayed: true, note: 'Scraped by the office PC and relayed here (RELAYED_PORTALS).' },
+      liveTenders: [],
+    };
+  }
   const viaProxy = Boolean(proxyFor(portal.jurisdiction));
   const page = await (await contextFor(portal.jurisdiction)).newPage();
   page.setDefaultTimeout(15000);
@@ -1146,6 +1161,7 @@ function runRefresh(reason: string): Promise<void> {
         new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Portal sync exceeded its time limit')), SCRAPE_TIMEOUT_MS)),
       ]);
       state = mergeScrape(state, fresh);
+      void relayLivePortals(fresh);
       const c = state.lastChange;
       console.log(
         `[feed] ${reason} sync done in ${((Date.now() - started) / 1000).toFixed(0)}s: ${state.response?.tenders.length ?? 0} tenders · ${fresh.syncLabel}` +
@@ -1179,7 +1195,26 @@ export function getFeedMeta(): FeedMeta {
 
 function buildResponse(): LiveTendersResponse {
   const base = state.response ?? placeholder();
-  return { ...base, tenders: decorate(state), refreshing: pendingRefresh !== null, feed: getFeedMeta() };
+  const relayed = state.relayed ?? {};
+  const now = Date.now();
+  const portals = base.portals.map((p) => {
+    const r = relayed[p.jurisdiction];
+    if (!r) return p;
+    const fresh = now - Date.parse(r.at) < RELAY_FRESH_MS;
+    const open = r.tenders.filter((t) => Date.parse(t.closingDate) > now).length;
+    const when = new Date(r.at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
+    return {
+      ...p,
+      status: fresh ? ('live' as const) : ('fallback' as const),
+      fetchedCount: open,
+      relayed: true,
+      checkedAt: r.at,
+      note: fresh
+        ? `Live via the office PC relay (received ${when}). ${r.note}`
+        : `Last received from the office PC at ${when} — not refreshed since (is the PC on and running the app?). Showing that list.`,
+    };
+  });
+  return { ...base, portals, tenders: decorate(state), refreshing: pendingRefresh !== null, feed: getFeedMeta() };
 }
 
 export async function fetchLiveOrCachedTenders(forceRefresh = false): Promise<LiveTendersResponse> {
@@ -1224,7 +1259,7 @@ export async function startAutoRefresh(): Promise<void> {
   const nextDelay = () => {
     const f = state.consecutiveFailures;
     // A state portal (TS / AP) missed this run while the other worked → try again sooner
-    const statePortalDown = state.response?.portals.some((p) => (p.jurisdiction === 'TS' || p.jurisdiction === 'AP') && p.status !== 'live');
+    const statePortalDown = state.response?.portals.some((p) => (p.jurisdiction === 'TS' || p.jurisdiction === 'AP') && p.status !== 'live' && !p.relayed);
     if (f === 0 && statePortalDown) return Math.min(10 * 60_000, base);
     if (f === 0) return base + (Math.random() - 0.5) * 0.2 * base; // ±10% jitter
     if (f === 1) return Math.min(5 * 60_000, base); // quick retry after a transient failure
@@ -1234,7 +1269,7 @@ export async function startAutoRefresh(): Promise<void> {
   const tick = async () => {
     const lastAttempt = state.lastAttemptAt ? Date.parse(state.lastAttemptAt) : 0;
     // An external / manual sync ran recently — don't hammer the portals.
-    const retrying = state.response?.portals.some((p) => (p.jurisdiction === 'TS' || p.jurisdiction === 'AP') && p.status !== 'live');
+    const retrying = state.response?.portals.some((p) => (p.jurisdiction === 'TS' || p.jurisdiction === 'AP') && p.status !== 'live' && !p.relayed);
     if (Date.now() - lastAttempt < base / 2 && state.consecutiveFailures === 0 && !retrying) {
       schedule(base - (Date.now() - lastAttempt));
       return;
@@ -1482,4 +1517,134 @@ export async function upsertIrepsTenders(tenders: Tender[]): Promise<{ added: nu
     await saveState(state);
   }
   return { added, updated, tenders: [...byId.values()].filter((t) => Date.parse(t.closingDate) > Date.now()) };
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Portal sessions (CAPTCHA-protected NIC portals collected by an assisted sync or a relay)    */
+/* ------------------------------------------------------------------------------------------ */
+
+/**
+ * Store one portal's tenders from an assisted sync.
+ * complete = every page was collected → the portal's previous list is replaced (withdrawn tenders drop out);
+ * otherwise new/changed tenders are merged in and nothing is removed.
+ */
+export async function replacePortalTenders(
+  portalCode: string,
+  tenders: Tender[],
+  complete: boolean,
+  via: 'local' | 'relay'
+): Promise<{ added: number; updated: number; removed: number; total: number }> {
+  await ensureLoaded();
+  const now = new Date().toISOString();
+  const others = (state.manual ?? []).filter((t) => t.portalCode !== portalCode);
+  const previous = new Map((state.manual ?? []).filter((t) => t.portalCode === portalCode).map((t) => [t.id, t]));
+  const firstImport = previous.size === 0;
+  let added = 0;
+  let updated = 0;
+  const next = new Map<string, Tender>(complete ? [] : previous);
+  for (const t of tenders) {
+    const prev = previous.get(t.id);
+    if (!prev) {
+      added++;
+      next.set(t.id, { ...t, firstSeenAt: now, baseline: firstImport });
+      continue;
+    }
+    const moved = prev.closingDate !== t.closingDate;
+    if (moved || prev.title !== t.title || prev.estimatedValueCr !== t.estimatedValueCr) updated++;
+    next.set(t.id, {
+      ...t,
+      firstSeenAt: prev.firstSeenAt,
+      baseline: prev.baseline,
+      previousClosingDate: moved ? prev.closingDate : prev.previousClosingDate,
+      closingDateChangedAt: moved ? now : prev.closingDateChangedAt,
+    });
+  }
+  const removed = complete ? [...previous.keys()].filter((id) => !next.has(id)).length : 0;
+  state = {
+    ...state,
+    manual: [...others, ...next.values()],
+    portalSyncs: { ...(state.portalSyncs ?? {}), [portalCode]: { at: now, count: next.size, complete, via } },
+    version: state.version + 1,
+  };
+  await saveState(state);
+  return { added, updated, removed, total: next.size };
+}
+
+export async function getPortalSyncs(): Promise<Record<string, import('./tenderStore.ts').PortalSyncRecord>> {
+  await ensureLoaded();
+  return state.portalSyncs ?? {};
+}
+
+
+/* ------------------------------------------------------------------------------------------ */
+/* Live-portal relay: a portal that blocks the hosting server (AP blocks foreign servers) is    */
+/* scraped by an office PC in India, which sends the result to the hosted app.                 */
+/* ------------------------------------------------------------------------------------------ */
+
+/** Hosted app: portals it does NOT scrape itself because a relay supplies them (e.g. "AP"). */
+function relayedPortals(): Set<string> {
+  return new Set((process.env.RELAYED_PORTALS ?? '').toUpperCase().split(/[\s,]+/).filter(Boolean));
+}
+
+/** Office PC: after its own successful scrape, send these portals to RELAY_URL (default AP). */
+async function relayLivePortals(fresh: LiveTendersResponse): Promise<void> {
+  const url = process.env.RELAY_URL?.trim();
+  const token = process.env.RELAY_TOKEN?.trim();
+  if (!url || !token) return;
+  const wanted = new Set((process.env.RELAY_PORTALS || 'AP').toUpperCase().split(/[\s,]+/).filter(Boolean));
+  for (const p of fresh.portals) {
+    if (!wanted.has(p.jurisdiction) || p.status !== 'live' || p.relayed) continue;
+    const tenders = fresh.tenders.filter((t) => t.jurisdiction === p.jurisdiction);
+    if (!tenders.length) continue;
+    try {
+      const { gzipSync } = await import('node:zlib');
+      const res = await fetch(`${url.replace(/\/$/, '')}/api/tenders/relay`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip', Authorization: `Bearer ${token}` },
+        body: gzipSync(JSON.stringify({ jurisdiction: p.jurisdiction, note: p.note, complete: p.complete !== false, tenders })),
+        signal: AbortSignal.timeout(60_000),
+      });
+      const body = (await res.json().catch(() => ({}))) as { stored?: number; error?: string };
+      console.log(res.ok ? `[relay] ${p.jurisdiction}: sent ${tenders.length} tenders to ${new URL(url).host} (${body.stored} stored)` : `[relay] ${p.jurisdiction} failed: ${body.error ?? `HTTP ${res.status}`}`);
+    } catch (err) {
+      console.warn(`[relay] ${p.jurisdiction} failed:`, err instanceof Error ? err.message : err);
+    }
+  }
+}
+
+const RELAY_ID: Record<string, RegExp> = { TS: /^live-html-ts-[\w-]{1,60}$/, AP: /^live-html-ap-[\w-]{1,60}$/ };
+
+/** Hosted app: store a relayed portal scrape (token-checked by the route). */
+export async function ingestRelayedPortal(jurisdiction: string, note: string, complete: boolean, input: unknown[]): Promise<{ stored: number; added: number }> {
+  await ensureLoaded();
+  const idOk = RELAY_ID[jurisdiction];
+  if (!idOk) throw new Error('Only TS and AP can be relayed.');
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+  const tenders = input
+    .filter((t): t is Tender => !!t && typeof t === 'object' && typeof (t as Tender).id === 'string' && idOk.test((t as Tender).id))
+    .filter((t) => t.jurisdiction === jurisdiction && typeof t.title === 'string' && Date.parse(t.closingDate) > now)
+    .slice(0, 20_000)
+    .map((t) => ({ ...t, sourceMode: 'live_html' as const, staleSince: undefined }));
+  const previous = state.relayed?.[jurisdiction];
+  // An incomplete scrape on the PC must not make missing tenders disappear here
+  const merged = complete || !previous ? tenders : [...new Map([...previous.tenders, ...tenders].map((t) => [t.id, t])).values()];
+  // Same new / revised tracking as this server's own scrapes; the first relay is the baseline
+  const firstRelay = !previous;
+  const track = { ...state.track };
+  let added = 0;
+  for (const t of merged) {
+    const tr = track[t.id];
+    if (!tr) {
+      track[t.id] = { firstSeenAt: firstRelay ? state.baselineAt : nowIso, lastSeenAt: nowIso, closingDate: t.closingDate };
+      if (!firstRelay) added++;
+    } else if (Math.abs(Date.parse(tr.closingDate) - Date.parse(t.closingDate)) >= 60_000) {
+      track[t.id] = { ...tr, lastSeenAt: nowIso, previousClosingDate: tr.closingDate, closingDate: t.closingDate, closingChangedAt: nowIso };
+    } else {
+      track[t.id] = { ...tr, lastSeenAt: nowIso };
+    }
+  }
+  state = { ...state, track, relayed: { ...(state.relayed ?? {}), [jurisdiction]: { at: nowIso, note: note.slice(0, 300), tenders: merged } }, version: state.version + 1 };
+  await saveState(state);
+  return { stored: merged.length, added };
 }

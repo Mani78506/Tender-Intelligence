@@ -10,6 +10,7 @@ import {
   getCountdownMeta,
   getEligibilityMeta,
   getJurisdictionMeta,
+  portalLinkHelp,
 } from '../utils/formatters';
 import { PqTab } from './drawer/PqTab';
 import { AiSummaryTab } from './drawer/AiSummaryTab';
@@ -46,6 +47,7 @@ const STATE_PILL: Record<Tender['jurisdiction'], string> = {
   AP: 'bg-sky-50 text-sky-700 ring-sky-200',
   CENTRAL: 'bg-indigo-50 text-indigo-700 ring-indigo-200',
   IREPS: 'bg-indigo-600 text-white ring-indigo-700',
+  STATE: 'bg-amber-50 text-amber-800 ring-amber-200',
 };
 
 export function TenderDrawer(props: TenderDrawerProps) {
@@ -263,6 +265,8 @@ function DrawerHeader({
               href={portalUrl}
               target="_blank"
               rel="noopener noreferrer"
+              onClick={() => portalLinkHelp(tender).onOpen?.()}
+              title={portalLinkHelp(tender).title}
               className="inline-flex h-7 items-center gap-1 rounded-md border border-slate-200 px-2 text-[11.5px] font-medium text-slate-600 hover:text-slate-900"
             >
               Portal <ExternalLink className="h-3 w-3" />
@@ -276,7 +280,7 @@ function DrawerHeader({
 
       <div className="mt-3 flex flex-wrap items-center gap-1.5">
         <span className={`rounded px-1 py-px text-[9.5px] font-bold tracking-wide ring-1 ring-inset ${STATE_PILL[tender.jurisdiction]}`}>
-          {getJurisdictionMeta(tender.jurisdiction).code}
+          {getJurisdictionMeta(tender.jurisdiction, tender.locationState).code}
         </span>
         <span className="font-mono text-[12px] font-semibold text-slate-800">{tender.tenderNumber}</span>
         {tender.eligibility !== 'UNKNOWN' && (

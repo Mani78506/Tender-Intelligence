@@ -67,12 +67,27 @@ export function getEligibilityMeta(status: EligibilityStatus): {
   }
 }
 
-export function getJurisdictionMeta(jurisdiction: Jurisdiction): {
+/** Two-letter vehicle-registration style codes for state portals. */
+export const STATE_CODES: Record<string, string> = {
+  'Andhra Pradesh': 'AP', 'Arunachal Pradesh': 'AR', Assam: 'AS', Bihar: 'BR', Chhattisgarh: 'CG', Delhi: 'DL', Goa: 'GA',
+  Gujarat: 'GJ', Haryana: 'HR', 'Himachal Pradesh': 'HP', 'Jammu & Kashmir': 'JK', Jharkhand: 'JH', Karnataka: 'KA', Kerala: 'KL',
+  Ladakh: 'LA', 'Madhya Pradesh': 'MP', Maharashtra: 'MH', Manipur: 'MN', Meghalaya: 'ML', Mizoram: 'MZ', Nagaland: 'NL',
+  Odisha: 'OD', Puducherry: 'PY', Punjab: 'PB', Rajasthan: 'RJ', Sikkim: 'SK', 'Tamil Nadu': 'TN', Telangana: 'TS',
+  Tripura: 'TR', 'Uttar Pradesh': 'UP', Uttarakhand: 'UK', 'West Bengal': 'WB', Chandigarh: 'CH',
+};
+
+export function getJurisdictionMeta(jurisdiction: Jurisdiction, state?: string): {
   code: string;
   label: string;
   badgeClass: string;
 } {
   switch (jurisdiction) {
+    case 'STATE':
+      return {
+        code: (state && STATE_CODES[state]) || 'ST',
+        label: state || 'Other state',
+        badgeClass: 'bg-amber-50 text-amber-800 border border-amber-200',
+      };
     case 'TS':
       return {
         code: 'TS',
@@ -218,4 +233,16 @@ export function getValueBand(valueCr: number): Exclude<import('../types/tender')
   if (valueCr <= 10) return 'B1_10';
   if (valueCr <= 50) return 'B10_50';
   return 'ABOVE_50';
+}
+
+/**
+ * NIC portals behind a CAPTCHA cannot deep-link to one tender, so their "Portal" link opens the
+ * Active Tenders page; copying the Tender ID lets the user paste it into the portal's Tender ID search.
+ */
+export function portalLinkHelp(tender: { sourceMode: string; tenderNumber: string }): { title: string; onOpen?: () => void } {
+  if (tender.sourceMode !== 'portal_session') return { title: 'Open on the official portal' };
+  return {
+    title: `Opens the portal's Active Tenders page. Tender ID ${tender.tenderNumber} is copied — paste it in the portal's Tender ID search (the portal asks for its CAPTCHA).`,
+    onOpen: () => void navigator.clipboard?.writeText(tender.tenderNumber).catch(() => {}),
+  };
 }

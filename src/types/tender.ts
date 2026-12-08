@@ -1,4 +1,5 @@
-export type Jurisdiction = 'TS' | 'AP' | 'CENTRAL' | 'IREPS';
+/** Portal family. STATE = other states' eProcurement portals (the state is in `locationState`). */
+export type Jurisdiction = 'TS' | 'AP' | 'CENTRAL' | 'IREPS' | 'STATE';
 
 export type EligibilityStatus =
   | 'DIRECT_ELIGIBLE'
@@ -9,9 +10,12 @@ export type EligibilityStatus =
 export type TenderCategory =
   | 'Water & UGD'
   | 'Drains & Roads'
-  | 'Buildings & Interiors';
+  | 'Buildings & Interiors'
+  /** Supplies, services and works outside PCMR's three civil domains. */
+  | 'Other';
 
-export type StateScopeFilter = 'ALL' | 'TS' | 'AP' | 'CENTRAL' | 'IREPS';
+/** 'STATE:<name>' selects one other state, e.g. 'STATE:Tamil Nadu'. */
+export type StateScopeFilter = 'ALL' | 'TS' | 'AP' | 'CENTRAL' | 'IREPS' | 'STATE' | `STATE:${string}`;
 
 export type WorkspaceTab =
   | 'PREFERRED'
@@ -46,7 +50,12 @@ export interface Tender {
   authority: string;
   authorityShort: string;
   jurisdiction: Jurisdiction;
-  locationState: 'Telangana' | 'Andhra Pradesh';
+  /** State name ("Telangana", "Tamil Nadu", …); "India" for central portals. */
+  locationState: string;
+  /** Registry code of the portal session that imported it (e.g. 'CPPP', 'TN'). */
+  portalCode?: string;
+  /** Imported in a portal's first sync (its baseline) — never flagged as a new tender. */
+  baseline?: boolean;
   district: string;
   portalName: string;
   portalDomain: string;
@@ -68,7 +77,7 @@ export interface Tender {
   scopeSummary: string;
   keyMaterials: string[];
   /** 'manual' = entered by an estimator from a portal that cannot be scraped (e.g. IREPS: CAPTCHA + OTP login). */
-  sourceMode: 'live_grounded' | 'live_html' | 'cached' | 'manual' | 'ireps_session';
+  sourceMode: 'live_grounded' | 'live_html' | 'cached' | 'manual' | 'ireps_session' | 'portal_session';
   /** NIC eProcurement internal ids (TS / AP) used to open the tender's detail page and documents. */
   portalRefs?: { indentId: string; category: string; procurementId: string };
   /** Railway zone / division for IREPS tenders, e.g. "SCR · Secunderabad". */
@@ -95,6 +104,8 @@ export interface PortalSyncStatus {
   checkedAt: string;
   /** False when the portal answered but not every search page could be read (rows missing this run). */
   complete?: boolean;
+  /** This server does not scrape the portal itself (RELAYED_PORTALS); data comes from an office-PC relay. */
+  relayed?: boolean;
 }
 
 export interface FeedMeta {

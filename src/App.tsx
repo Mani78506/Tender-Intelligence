@@ -57,7 +57,8 @@ export interface PendingFeed {
 /** What changed between the tenders on screen and a newer feed. */
 function diffFeeds(current: Tender[], next: Tender[]) {
   const cur = new Map(current.map((t) => [t.id, t]));
-  const added = next.filter((t) => !cur.has(t.id));
+  // A portal's first import (baseline) is not "new tenders" — no banner/alerts for thousands of existing listings
+  const added = next.filter((t) => !cur.has(t.id) && !t.baseline);
   const revised = next.filter((t) => {
     const c = cur.get(t.id);
     return !!c && Math.abs(Date.parse(c.closingDate) - Date.parse(t.closingDate)) >= 60_000;
@@ -464,8 +465,19 @@ export default function App() {
   // Tenders scoped by the toolbar state pills
   const stateScopedTenders = useMemo(() => {
     if (stateScope === 'ALL') return tenders;
+    if (stateScope.startsWith('STATE:')) {
+      const name = stateScope.slice(6);
+      return tenders.filter((t) => t.jurisdiction === 'STATE' && t.locationState === name);
+    }
     return tenders.filter((t) => t.jurisdiction === stateScope);
   }, [tenders, stateScope]);
+
+  // Other states' portals present in the feed (state dropdown lists each with its count)
+  const otherStates = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const t of tenders) if (t.jurisdiction === 'STATE') counts.set(t.locationState, (counts.get(t.locationState) ?? 0) + 1);
+    return [...counts].map(([name, count]) => ({ name, count })).sort((a, b) => a.name.localeCompare(b.name));
+  }, [tenders]);
 
   // Dynamic Tab Counts
   const tabCounts = useMemo<Record<WorkspaceTab, number>>(() => {
@@ -805,6 +817,8 @@ export default function App() {
           onSyncNow={() => void loadTenders(true)}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
           tabCounts={tabCounts}
+          otherStates={otherStates}
+          onPortalImported={() => void loadTenders(false)}
           valueBand={valueBand}
           valueBandCounts={valueBandCounts}
           onValueBandChange={(band) => {
