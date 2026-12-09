@@ -78,7 +78,67 @@ function base(tender: Tender, status: NitDetails['status'], message?: string): N
   };
 }
 
+/** CAPTCHA portals: NIT parameters from the details page read during the sync (documents need the portal's CAPTCHA). */
+function fromPortalDetails(tender: Tender): NitDetails {
+  const d = tender.portalDetails!;
+  const out = base(tender, 'ready');
+  out.engine = 'portal';
+  out.fetchedAt = d.readAt;
+  out.periodMonths = d.periodMonths;
+  out.emdRupees = d.emdRupees;
+  out.equipment = d.equipment;
+  out.portalFacts = d.facts;
+  out.portalDocuments = d.documents;
+  if (d.location) out.notes.push(`Location: ${d.location}`);
+  if (d.preBidMeeting) out.notes.push(`Pre-bid meeting: ${d.preBidMeeting}`);
+  if (d.tenderFeeRupees) out.notes.push(`Tender fee: ₹${d.tenderFeeRupees.toLocaleString('en-IN')}`);
+  out.message = "Read from the portal's tender details page. Minimum quantities and similar-work values are in the NIT documents, which the portal releases only after its own CAPTCHA.";
+  return out;
+}
+
+/** GeM: the bid document PDF is public (no CAPTCHA). Downloaded in a browser session (GeM's firewall blocks plain requests). */
+async function readGemNit(tender: Tender): Promise<NitDetails> {
+  const started = Date.now();
+  const marks: Record<string, number> = {};
+  const out = base(tender, 'ready');
+  const docs: Downloaded[] = [];
+  const url = tender.verifyUrl;
+  const release = await acquireBrowserSlot();
+  let browser: Awaited<ReturnType<typeof launchChromium>> | undefined;
+  try {
+    browser = await launchChromium();
+    // No custom user-agent: GeM's firewall serves an HTML page instead of the PDF when the browser's identity is altered
+    const page = await (await browser.newContext({ acceptDownloads: true })).newPage();
+    // GeM's firewall cookies are in place once the page's own first bid list has loaded
+    const listLoaded = page.waitForResponse((res) => /\/all-bids-data/.test(res.url()), { timeout: 45_000 }).catch(() => null);
+    await page.goto('https://bidplus.gem.gov.in/all-bids', { waitUntil: 'domcontentloaded', timeout: 60_000 });
+    await listLoaded;
+    let r = await page.request.get(url, { timeout: 60_000 });
+    if ((await r.body()).subarray(0, 5).toString() !== '%PDF-') {
+      await page.waitForTimeout(2000);
+      r = await page.request.get(url, { timeout: 60_000 });
+    }
+    const buf = await r.body();
+    if (r.ok() && buf.subarray(0, 5).toString() === '%PDF-' && buf.length <= MAX_DOC_BYTES) docs.push({ name: `GeM bid document ${tender.tenderNumber}.pdf`, buf });
+    else out.message = `GeM did not return the bid document (HTTP ${r.status()}, ${r.headers()['content-type'] ?? 'unknown type'}).`;
+  } catch (err) {
+    out.status = 'error';
+    out.message = `GeM could not be reached: ${err instanceof Error ? err.message.split(String.fromCharCode(10))[0].slice(0, 160) : 'unknown error'}`;
+  } finally {
+    await browser?.close().catch(() => {});
+    release();
+  }
+  marks.docs = Date.now();
+  if (!docs.length) return out;
+  return analyzeDocuments(tender, out, docs, started, marks);
+}
+
 export async function getNitDetails(tender: Tender, refresh = false): Promise<NitDetails> {
+  if (tender.sourceMode === 'gem') return cachedRead(tender, refresh, () => readGemNit(tender));
+  if (tender.sourceMode === 'portal_session') {
+    if (tender.portalDetails) return fromPortalDetails(tender);
+    return base(tender, 'unsupported', 'Details for this tender have not been read yet — the next portal sync with "Read tender details" on will add them.');
+  }
   if (!['TS', 'AP'].includes(tender.jurisdiction) || !tender.portalRefs) {
     return base(
       tender,
@@ -88,6 +148,11 @@ export async function getNitDetails(tender: Tender, refresh = false): Promise<Ni
         : 'Portal reference for this tender is not available yet — it appears after the next sync.'
     );
   }
+  return cachedRead(tender, refresh, () => readNit(tender));
+}
+
+/** Cached per tender (re-read when the closing date changes, after errors, or when Gemini was busy). */
+async function cachedRead(tender: Tender, refresh: boolean, reader: () => Promise<NitDetails>): Promise<NitDetails> {
   if (!refresh) {
     try {
       const cached = JSON.parse(await fs.readFile(cacheFile(tender.id), 'utf8')) as CacheEntry;
@@ -100,7 +165,7 @@ export async function getNitDetails(tender: Tender, refresh = false): Promise<Ni
   }
   const existing = inFlight.get(tender.id);
   if (existing) return existing;
-  const job = serial(() => readNit(tender))
+  const job = serial(reader)
     .then(async (details) => {
       try {
         await fs.mkdir(cacheDir(), { recursive: true });
@@ -230,6 +295,11 @@ async function readNit(tender: Tender): Promise<NitDetails> {
     await fs.writeFile(path.join(cacheDir(), 'files', tender.id, '_detail.html'), detailHtml).catch(() => {});
   }
   applyDetailPage(out, detailHtml);
+  return analyzeDocuments(tender, out, docs, started, marks);
+}
+
+/** Shared by every source: unpack bundles, read text (or send scans to Gemini), extract PQ clauses. */
+async function analyzeDocuments(tender: Tender, out: NitDetails, docs: Downloaded[], started: number, marks: Record<string, number>): Promise<NitDetails> {
 
   // 3) Unpack ZIP bundles (departments often upload "SBD.zip" / "NIT.zip" holding the .docx / .pdf / .xlsx)
   const files: Downloaded[] = [];
@@ -379,6 +449,7 @@ function applyDetailPage(out: NitDetails, html: string) {
 /* ---------------- Gemini ---------------- */
 
 interface AiClauses {
+  emdRupees?: number | null;
   quantitiesClausePresent?: boolean;
   minQuantities?: Array<{ item?: string; quantity?: number | null; unit?: string | null }>;
   experienceYears?: number | null;
@@ -391,7 +462,7 @@ interface AiClauses {
   notes?: string[];
 }
 
-const NIT_PROMPT = `You read an Indian state government (Telangana / Andhra Pradesh) civil works tender document (NIT / bid document) and extract the bidder pre-qualification (PQ) requirements as JSON.
+const NIT_PROMPT = `You read an Indian government tender document — a state eProcurement NIT, a CPPP tender document or a GeM (Government e-Marketplace) bid document — and extract the bidder pre-qualification (PQ) requirements as JSON.
 
 Extract exactly what the document states — never invent or estimate values. Use null when a value is absent or left blank (e.g. "Rs.________ Lakhs").
 
@@ -403,7 +474,9 @@ Extract exactly what the document states — never invent or estimate values. Us
 - liquidAssetsCr: liquid assets / credit facilities / solvency required, in ₹ crore.
 - bidCapacityMultiplier: k in the bid capacity formula "(k A N − B)" — e.g. "(3AN-B)" → 3, "(2AN-B)" → 2.
 - equipment: key & critical equipment required with quantities.
-- notes: up to 4 short notes on anything unusual in the PQ (e.g. registration class required, JV conditions).`;
+- emdRupees: EMD / bid security amount in rupees (GeM: "EMD Amount"); null if exempted or not stated.
+- GeM wording: "Minimum Average Annual Turnover of the bidder" → turnoverRequirementCr (convert lakh/rupees to crore); "Years of Past Experience Required" → experienceYears; "Past Performance" (% of bid quantity supplied earlier) and "Past Experience of Similar Services" → mention in notes with the percentage.
+- notes: up to 4 short notes on anything unusual in the PQ (e.g. registration class required, JV conditions, MSE / startup exemptions).`;
 
 const NIT_SCHEMA = {
   type: Type.OBJECT,
@@ -418,6 +491,7 @@ const NIT_SCHEMA = {
     similarWorkClause: { type: Type.STRING, enum: ['filled', 'blank', 'absent'] },
     turnoverRequirementCr: { type: Type.NUMBER, nullable: true },
     liquidAssetsCr: { type: Type.NUMBER, nullable: true },
+    emdRupees: { type: Type.NUMBER, nullable: true },
     bidCapacityMultiplier: { type: Type.NUMBER, nullable: true },
     equipment: { type: Type.ARRAY, items: { type: Type.OBJECT, properties: { item: { type: Type.STRING }, qty: { type: Type.STRING } } } },
     notes: { type: Type.ARRAY, items: { type: Type.STRING } },
@@ -475,6 +549,7 @@ function mergeAi(out: NitDetails, ai: AiClauses) {
   if (out.similarWorkValueCr) out.similarWorkClause = 'filled';
   out.turnoverRequirementCr = pos(ai.turnoverRequirementCr) ?? out.turnoverRequirementCr;
   out.liquidAssetsCr = pos(ai.liquidAssetsCr) ?? out.liquidAssetsCr;
+  out.emdRupees = out.emdRupees ?? pos(ai.emdRupees);
   const k = pos(ai.bidCapacityMultiplier);
   if (k && k >= 1 && k <= 4) {
     out.bidCapacityMultiplier = k;

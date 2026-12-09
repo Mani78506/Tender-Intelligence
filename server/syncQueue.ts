@@ -3,7 +3,7 @@
  * answers each portal's CAPTCHA in turn in one sitting. Each step is an ordinary portal sync
  * (gepnicAssisted); the queue only decides what runs next.
  */
-import { cancelPortalSync, getPortalSyncStatus, startPortalSync, type PortalSyncStatus } from './gepnicAssisted.ts';
+import { cancelPortalSync, getPortalSyncStatus, startPortalSync, type BatchOptions, type PortalSyncStatus } from './gepnicAssisted.ts';
 import { gepnicPortal } from './gepnicPortals.ts';
 
 export type QueueItemState = 'queued' | 'running' | 'done' | 'failed' | 'skipped';
@@ -28,6 +28,7 @@ export interface QueueStatus {
 const ACTIVE = ['starting', 'waiting_captcha', 'checking_captcha', 'collecting', 'saving'];
 
 let queue: QueueStatus = { running: false, startedAt: null, finishedAt: null, items: [], current: null };
+let options: Partial<BatchOptions> = {};
 let stopRequested = false;
 let skipRequested = false;
 
@@ -45,7 +46,7 @@ async function runQueue() {
     if (item.state !== 'queued') continue;
     skipRequested = false;
     item.state = 'running';
-    const started = startPortalSync(item.code);
+    const started = startPortalSync(item.code, options);
     if (started.errorCode === 'BUSY') {
       item.state = 'failed';
       item.message = 'Another portal sync was already running.';
@@ -69,8 +70,9 @@ async function runQueue() {
   queue = { ...queue, running: false, finishedAt: new Date().toISOString() };
 }
 
-export function startQueue(codes: string[]): QueueStatus {
+export function startQueue(codes: string[], opts: Partial<BatchOptions> = {}): QueueStatus {
   if (queue.running) return getQueueStatus();
+  options = opts;
   const items = [...new Set(codes.map((c) => c.toUpperCase()))]
     .map((code) => gepnicPortal(code))
     .filter((p): p is NonNullable<typeof p> => !!p)

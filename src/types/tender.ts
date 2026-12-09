@@ -1,5 +1,5 @@
 /** Portal family. STATE = other states' eProcurement portals (the state is in `locationState`). */
-export type Jurisdiction = 'TS' | 'AP' | 'CENTRAL' | 'IREPS' | 'STATE';
+export type Jurisdiction = 'TS' | 'AP' | 'CENTRAL' | 'IREPS' | 'STATE' | 'GEM';
 
 export type EligibilityStatus =
   | 'DIRECT_ELIGIBLE'
@@ -15,7 +15,7 @@ export type TenderCategory =
   | 'Other';
 
 /** 'STATE:<name>' selects one other state, e.g. 'STATE:Tamil Nadu'. */
-export type StateScopeFilter = 'ALL' | 'TS' | 'AP' | 'CENTRAL' | 'IREPS' | 'STATE' | `STATE:${string}`;
+export type StateScopeFilter = 'ALL' | 'TS' | 'AP' | 'CENTRAL' | 'IREPS' | 'GEM' | 'STATE' | `STATE:${string}`;
 
 export type WorkspaceTab =
   | 'PREFERRED'
@@ -23,6 +23,7 @@ export type WorkspaceTab =
   | 'AP'
   | 'CENTRAL'
   | 'IREPS'
+  | 'GEM'
   | 'ALL';
 
 export type SidebarView =
@@ -42,6 +43,21 @@ export interface GroundingSource {
   uri: string;
 }
 
+/** Facts from a portal's tender details page (CAPTCHA portals): EMD, period, location, equipment, documents. */
+export interface PortalDetails {
+  readAt: string;
+  /** Every labelled value the details page showed, in display order. */
+  facts: Array<{ label: string; value: string }>;
+  emdRupees: number | null;
+  tenderFeeRupees: number | null;
+  periodMonths: number | null;
+  location: string | null;
+  preBidMeeting: string | null;
+  equipment: Array<{ item: string; qty: string }>;
+  /** Names of the tender's documents on the portal (downloading needs the portal's CAPTCHA). */
+  documents: string[];
+}
+
 export interface Tender {
   id: string;
   tenderNumber: string;
@@ -57,6 +73,8 @@ export interface Tender {
   portalCode?: string;
   /** Imported in a portal's first sync (its baseline) — never flagged as a new tender. */
   baseline?: boolean;
+  /** Read from the portal's tender details page during a CAPTCHA session (no documents needed). */
+  portalDetails?: PortalDetails;
   district: string;
   portalName: string;
   portalDomain: string;
@@ -78,7 +96,7 @@ export interface Tender {
   scopeSummary: string;
   keyMaterials: string[];
   /** 'manual' = entered by an estimator from a portal that cannot be scraped (e.g. IREPS: CAPTCHA + OTP login). */
-  sourceMode: 'live_grounded' | 'live_html' | 'cached' | 'manual' | 'ireps_session' | 'portal_session';
+  sourceMode: 'live_grounded' | 'live_html' | 'cached' | 'manual' | 'ireps_session' | 'portal_session' | 'gem';
   /** NIC eProcurement internal ids (TS / AP) used to open the tender's detail page and documents. */
   portalRefs?: { indentId: string; category: string; procurementId: string };
   /** Railway zone / division for IREPS tenders, e.g. "SCR · Secunderabad". */

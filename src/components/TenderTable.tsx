@@ -63,6 +63,7 @@ const STATE_PILL: Record<Tender['jurisdiction'], string> = {
   CENTRAL: 'bg-indigo-50 text-indigo-700 ring-indigo-200',
   IREPS: 'bg-indigo-600 text-white ring-indigo-700',
   STATE: 'bg-amber-50 text-amber-800 ring-amber-200',
+  GEM: 'bg-orange-50 text-orange-800 ring-orange-200',
 };
 
 const PAGE = 60;

@@ -9,6 +9,9 @@ export interface FreshnessItem {
   count: number;
   status: 'live' | 'fresh' | 'stale' | 'never' | 'down';
   maintenance?: boolean;
+  resumeAt?: number;
+  listTotal?: number | null;
+  withDetails?: number;
 }
 
 /** A daily portal that should be in today's run: not fresh and not under maintenance. */

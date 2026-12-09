@@ -83,7 +83,7 @@ const PLACES: Place[] = [
   // East Central / Eastern / South Eastern / North East Frontier
   P(/danapur|\bdnr\b|patna/i, 'ECR', 'Danapur', 'Bihar', 'Patna'),
   P(/samastipur|\bspj\b/i, 'ECR', 'Samastipur', 'Bihar'),
-  P(/sonpur|see/i, 'ECR', 'Sonpur', 'Bihar', 'Saran'),
+  P(/sonpur|\bsee\b/i, 'ECR', 'Sonpur', 'Bihar', 'Saran'),
   P(/bela|\brwp\b|rail wheel plant/i, 'PU', 'Rail Wheel Plant Bela', 'Bihar', 'Saran'),
   P(/dhanbad|\bdhn\b/i, 'ECR', 'Dhanbad', 'Jharkhand'),
   P(/chakradharpur|\bckp\b/i, 'SER', 'Chakradharpur', 'Jharkhand', 'West Singhbhum'),

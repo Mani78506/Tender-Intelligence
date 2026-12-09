@@ -5,10 +5,11 @@
  * CAPTCHA picture inside our app. A person (admin or client) types what they see; the server enters it
  * on the portal and presses Search. Nothing solves or guesses the CAPTCHA — a person always answers it.
  *
- * After that the server collects everything automatically, the way it scrapes TS / AP: it picks the
- * largest "Items Per Page" and clicks the portal's own "next page" arrow until the last page, recording
- * every tender list the portal loads. If the portal asks for the CAPTCHA again mid-way ("Time Exceed"),
- * the new picture appears in the app and collection continues once it is answered.
+ * One CAPTCHA = one batch. After the answer the server works on its own: it sorts by published date,
+ * takes the largest "Items Per Page", reads the list page by page with the portal's own pager and opens
+ * each tender's details page (same session, no further CAPTCHA). It stops when the batch is full, when
+ * a "new tenders" run reaches tenders already collected, or the moment the portal wants another CAPTCHA
+ * — it never asks twice. The next run continues where this one stopped.
  *
  * No screen needed, so it also runs on a cloud host (when the portal accepts that host's network).
  */
@@ -17,7 +18,9 @@ import type { Tender } from '../src/types/tender.ts';
 import { acquireBrowserSlot } from './browser.ts';
 import { GEPNIC_PORTALS, gepnicPortal, type GepnicPortal } from './gepnicPortals.ts';
 import { mapGepnicRow, type RawGepnicRow } from './gepnicMap.ts';
-import { replacePortalTenders } from './scraper.ts';
+import { getPortalCursor, knownPortalTenderNumbers, replacePortalTenders, setPortalCursor, storedPortalDetails } from './scraper.ts';
+import { parsePortalDetails } from './gepnicDetails.ts';
+import { parseIrepsDate } from './irepsAssisted.ts';
 import { pushToLive } from './relayMirror.ts';
 
 export type PortalSyncState = 'idle' | 'starting' | 'waiting_captcha' | 'checking_captcha' | 'collecting' | 'saving' | 'done' | 'error' | 'cancelled';
@@ -212,13 +215,79 @@ async function choosePageSize(page: Page): Promise<boolean> {
 
 /* ---------------------------------------------------------------- the run */
 
-async function run(portal: GepnicPortal) {
+/** How a CAPTCHA run collects: one CAPTCHA, one batch. */
+export interface BatchOptions {
+  /** Tenders to collect in this run (the portal's own pages, newest first). */
+  batchSize: number;
+  /** 'new' = newest first, stop once tenders we already have appear; 'continue' = resume the full list where the last run stopped. */
+  mode: 'new' | 'continue';
+  /** Open each tender's details page (EMD, period, location, equipment, documents) in the same session. */
+  details: boolean;
+}
+
+export const DEFAULT_BATCH: BatchOptions = { batchSize: 300, mode: 'new', details: true };
+const DETAILS_PATH = /\/(home|activesearch)\/tender-(info-)?details(-view-more)?(\?|$)/;
+const DETAILS_FRESH_MS = 3 * 86_400_000;
+
+/** Runs in the portal page: click a pager arrow (first / prev / next / last). Returns 'clicked', 'disabled' or 'nopager'. */
+const PAGER_JS = String.raw`((which) => {
+  const sel = document.getElementById('drp_countPerPage');
+  if (!sel) return 'nopager';
+  let root = sel;
+  for (let i = 0; i < 10 && root; i++) {
+    if (root.querySelectorAll('button').length >= 4) break;
+    root = root.parentElement;
+  }
+  if (!root) return 'nopager';
+  const b = Array.from(root.querySelectorAll('button')).slice(-4);
+  const btn = { first: b[0], prev: b[1], next: b[2], last: b[3] }[which];
+  if (!btn) return 'nopager';
+  if (btn.disabled || btn.getAttribute('aria-disabled') === 'true' || btn.classList.contains('v-btn--disabled')) return 'disabled';
+  btn.click();
+  return 'clicked';
+})`;
+
+/** Choose an option in one of the portal's Vuetify selects (e.g. sort by "Published Date"). */
+async function chooseOption(page: Page, selector: string, want: RegExp): Promise<boolean> {
+  try {
+    const select = page.locator(selector).first();
+    if (!(await select.count())) return false;
+    const options = page.locator('.v-overlay-container .v-list-item:visible, [role="listbox"] [role="option"]:visible');
+    for (const opener of [select.locator('xpath=ancestor::*[contains(@class,"v-field")][1]'), select]) {
+      if (!(await opener.count())) continue;
+      await opener.first().click({ force: true, timeout: 4000 }).catch(() => {});
+      if (await options.first().waitFor({ timeout: 2500 }).then(() => true, () => false)) break;
+    }
+    const labels = await options.allInnerTexts().catch(() => [] as string[]);
+    const i = labels.findIndex((l) => want.test(l));
+    if (i < 0) {
+      await page.keyboard.press('Escape').catch(() => {});
+      return false;
+    }
+    await options.nth(i).click({ timeout: 4000 });
+    return true;
+  } catch {
+    await page.keyboard.press('Escape').catch(() => {});
+    return false;
+  }
+}
+
+const rowDate = (r: RawGepnicRow) => parseIrepsDate(String(r.publishDate ?? r.publishedDate ?? '')) ?? 0;
+
+async function run(portal: GepnicPortal, opts: BatchOptions) {
   const started = Date.now();
   const rows = new Map<string, RawGepnicRow>();
   const tenders = new Map<string, Tender>();
-  let complete = false;
   const set = (patch: Partial<PortalSyncStatus>) => (status = { ...status, ...patch });
   const release = await acquireBrowserSlot();
+
+  const known = await knownPortalTenderNumbers(portal.code);
+  const oldDetails = await storedPortalDetails(portal.code);
+  const cursor = await getPortalCursor(portal.code);
+  const details = new Map<string, NonNullable<Tender['portalDetails']>>();
+  let fresh = 0; // tenders in this batch that were not stored before
+  let stopReason = '';
+  let endOfList = false;
 
   try {
     // Images stay on (the CAPTCHA is a picture); /dev/shm flag for containers
@@ -227,23 +296,33 @@ async function run(portal: GepnicPortal) {
     let closed = false;
     browser.on('disconnected', () => (closed = true));
 
-    const take = (list: RawGepnicRow[]) => {
-      for (const row of list) {
-        const key = String(row.tenderId ?? row.id ?? JSON.stringify(row));
-        rows.set(key, row);
-        const t = mapGepnicRow(portal, row);
-        if (t) tenders.set(t.id, t);
-      }
-    };
-
-    // Record every tender list the portal's own page loads (the search, then each page we click to)
+    // Every list page the portal loads, with the offset it asked for
     let listResponses = 0;
     let captchaRejections = 0;
+    let expired = false;
     let pagesAtSolve = 0;
     let solvedAt = Date.now();
     let lastError = '';
+    let current: { offset: number; rows: RawGepnicRow[] } = { offset: 0, rows: [] };
+    let detailParts: unknown[] = [];
+    let detailResponses = 0;
     page.on('response', async (res) => {
-      if (res.request().method() !== 'POST' || !LIST_PATH.test(res.url())) return;
+      const req = res.request();
+      if (req.method() !== 'POST') return;
+      if (DETAILS_PATH.test(res.url())) {
+        if (!res.ok()) {
+          lastError = `details request answered HTTP ${res.status()}`;
+          return;
+        }
+        try {
+          detailParts.push(await res.json());
+          detailResponses++;
+        } catch {
+          /* not JSON */
+        }
+        return;
+      }
+      if (!LIST_PATH.test(res.url())) return;
       let json: unknown = null;
       try {
         json = await res.json();
@@ -252,14 +331,20 @@ async function run(portal: GepnicPortal) {
       }
       const r = readResult({ status: res.status(), json });
       if (r.kind === 'rows') {
-        take(r.rows);
+        let offset = 0;
+        try {
+          offset = Number(JSON.parse(req.postData() || '{}').offset) || 0;
+        } catch {
+          /* keep 0 */
+        }
+        current = { offset, rows: r.rows };
         if (r.total) set({ total: r.total });
         listResponses++;
-        set({ collected: tenders.size, pages: listResponses });
       } else if (r.kind === 'captcha') {
         captchaRejections++;
         if (r.expired) {
-          console.log(`[portal-sync] ${portal.code}: portal asked for the CAPTCHA again after ${listResponses - pagesAtSolve} page(s) / ${Math.round((Date.now() - solvedAt) / 1000)} s`);
+          expired = true;
+          console.log(`[portal-sync] ${portal.code}: portal asked for the CAPTCHA again after ${listResponses - pagesAtSolve} page(s) / ${Math.round((Date.now() - solvedAt) / 1000)} s — stopping this batch`);
         }
       } else {
         lastError = r.message;
@@ -269,15 +354,12 @@ async function run(portal: GepnicPortal) {
     const waitFor = async (cond: () => boolean, deadline: number) => {
       while (!closed && !cancelRequested && Date.now() < deadline) {
         if (cond()) return true;
-        await new Promise((r) => setTimeout(r, 300));
+        await new Promise((r) => setTimeout(r, 250));
       }
       return cond();
     };
 
-    /**
-     * Show the CAPTCHA on screen in the app until a person answers it correctly.
-     * Resolves true once the portal returned a tender list after the answer.
-     */
+    /** Show the CAPTCHA in the app until a person answers it correctly (once per run). */
     const solveWithPerson = async (prompt: string): Promise<boolean> => {
       let message = prompt;
       const deadline = Date.now() + ANSWER_WAIT_MS;
@@ -303,6 +385,7 @@ async function run(portal: GepnicPortal) {
         if (listResponses > beforeRows) {
           pagesAtSolve = listResponses;
           solvedAt = Date.now();
+          expired = false;
           return true;
         }
         message = 'The portal did not accept that CAPTCHA. Type the new picture.';
@@ -311,89 +394,221 @@ async function run(portal: GepnicPortal) {
       return false;
     };
 
-    // 1) Open the portal and get the person's CAPTCHA answer
+    const pager = async (which: 'first' | 'prev' | 'next' | 'last'): Promise<'moved' | 'end' | 'stuck'> => {
+      const before = listResponses;
+      const r = String(await page.evaluate(`${PAGER_JS}(${JSON.stringify(which)})`).catch(() => 'error'));
+      if (r === 'disabled') return 'end';
+      if (r !== 'clicked') return 'stuck';
+      const ok = await waitFor(() => listResponses > before || expired, Date.now() + 30_000);
+      return ok && !expired ? 'moved' : 'stuck';
+    };
+
+    /** Open one row's details page (same session — no CAPTCHA), read it, come back to the list. */
+    /**
+     * Open one row's details page (same session — no CAPTCHA), read it, come back to the list.
+     * Tight time limits: a portal whose details do not load must never slow down the list.
+     */
+    const readDetails = async (index: number): Promise<{ details: NonNullable<Tender['portalDetails']> | null; ms: number; why: string }> => {
+      const t0 = Date.now();
+      const view = page.locator('[aria-label="View Button"]').nth(index);
+      if (!(await view.count())) return { details: null, ms: 0, why: 'no "View" button on the list' };
+      detailParts = [];
+      const beforeDetails = detailResponses;
+      const beforeList = listResponses;
+      const listUrl = page.url();
+      await view.click({ timeout: 6000 }).catch(() => {});
+      const got = await waitFor(() => detailResponses > beforeDetails || expired, Date.now() + 8000);
+      if (got) await page.waitForTimeout(600); // the "view more" request follows the first one
+      const parts = detailParts;
+      const why = got
+        ? ''
+        : `details did not load (page went to ${page.url().replace(/^https?:\/\/[^/]+/, '')}${(await page.locator(CAPTCHA_IMG).count().catch(() => 0)) ? ', which shows a CAPTCHA' : ''})`;
+      // Back to the list: the portal re-loads the same page by itself
+      if (page.url() !== listUrl) {
+        await page.goBack({ timeout: 10_000 }).catch(() => {});
+        if (!(await waitFor(() => listResponses > beforeList || expired, Date.now() + 10_000))) {
+          await page.locator('button:visible, a:visible').filter({ hasText: /^\s*back\b/i }).first().click({ timeout: 3000 }).catch(() => {});
+          await waitFor(() => listResponses > beforeList || expired, Date.now() + 8000);
+        }
+      }
+      return { details: parts.length ? parsePortalDetails(...parts) : null, ms: Date.now() - t0, why };
+    };
+    let detailsOn = opts.details;
+    let detailFailures = 0;
+    let detailsNote = '';
+
+    // 1) Open the portal, sort newest first, and get the person's CAPTCHA answer (the only one this run)
     const base = TEST_BASE || portal.base;
     set({ message: `Opening ${portal.name}…` });
     await page.goto(`${base}/#/ActiveTenders`, { waitUntil: 'domcontentloaded', timeout: 60_000 });
-    if (!(await solveWithPerson(`Type the characters shown to load ${portal.name}'s tenders.`))) {
+    await page.locator(CAPTCHA_IMG).first().waitFor({ timeout: 30_000 }).catch(() => {});
+    const sorted = await chooseOption(page, '#drp_sortingOption', /published/i);
+    if (!(await solveWithPerson(`Type the characters shown to collect up to ${opts.batchSize} ${opts.mode === 'new' ? 'newest' : 'more'} tenders from ${portal.name}.`))) {
       throw Object.assign(new Error(closed ? 'The portal session closed.' : cancelRequested ? 'Cancelled.' : 'Nobody typed the CAPTCHA within 6 minutes.'), {
         code: cancelRequested ? 'CANCELLED' : 'NO_SEARCH',
       });
     }
-    set({ state: 'collecting', captchaImage: null, message: `Collecting active tenders from ${portal.name}…` });
+    set({ state: 'collecting', captchaImage: null, message: `Collecting from ${portal.name}…` });
     await page.waitForTimeout(800);
 
-    // 2) Largest "Items Per Page" the portal offers — fewer pages to click through
+    // 2) Largest "Items Per Page" the portal offers
     {
       const before = listResponses;
-      const rejects = captchaRejections;
-      if (await choosePageSize(page)) await waitFor(() => listResponses > before || captchaRejections > rejects, Date.now() + 30_000);
+      if (await choosePageSize(page)) await waitFor(() => listResponses > before || expired, Date.now() + 30_000);
     }
 
-    // 3) Click the portal's own "next page" arrow until it is disabled (or every listing is in)
-    let stalls = 0;
-    let seenRejects = captchaRejections;
-    while (!closed && !cancelRequested && Date.now() - started < HARD_LIMIT_MS) {
-      if (status.total !== null && rows.size >= status.total) {
-        complete = true;
+    // 3) Which end of the list is newest? (published-date sort may run either way)
+    const first = current.rows[0];
+    const last = current.rows[current.rows.length - 1];
+    const ascending = sorted && first && last ? rowDate(first) < rowDate(last) : false;
+    let forward: 'next' | 'prev' = 'next';
+    if (opts.mode === 'new' && ascending) {
+      // Newest are on the last page: start there and walk backwards
+      if ((await pager('last')) === 'moved') forward = 'prev';
+    }
+    if (opts.mode === 'continue' && cursor && !cursor.passComplete && cursor.offset > 0) {
+      // Resume: step forward page by page to where the last run stopped (listing pages only, no CAPTCHA)
+      set({ message: `Resuming ${portal.name} at listing ${cursor.offset + 1}…` });
+      while (current.offset + current.rows.length <= cursor.offset && !expired && !closed && !cancelRequested) {
+        const r = await pager('next');
+        if (r !== 'moved') break;
+      }
+    }
+
+    // 4) Phase 1 — the list: page by page until the batch is full, we are caught up, the list ends,
+    //    or the portal wants another CAPTCHA. Listing pages are cheap, so the batch always comes first.
+    let lastOffset = current.offset;
+    const visited: number[] = []; // page offsets in the order we read them
+    const needDetails = new Map<string, Tender>(); // tenderNumber → tender, details missing or old
+    const hasFreshDetails = (id: string) => {
+      const prev = oldDetails.get(id);
+      return !!prev && Date.now() - Date.parse(prev.readAt) < DETAILS_FRESH_MS;
+    };
+    while (!closed && !cancelRequested && Date.now() - started < HARD_LIMIT_MS && !expired) {
+      const pageRows = [...current.rows];
+      const pageOffset = current.offset;
+      lastOffset = pageOffset;
+      if (!visited.includes(pageOffset)) visited.push(pageOffset);
+      const order = forward === 'prev' ? [...pageRows.keys()].reverse() : [...pageRows.keys()];
+      let knownOnPage = 0;
+      for (const i of order) {
+        const row = pageRows[i];
+        const t = mapGepnicRow(portal, row);
+        const key = String(row.tenderId ?? row.id ?? i);
+        const isKnown = known.has(String(row.tenderId ?? ''));
+        if (isKnown) knownOnPage++;
+        if (!t) continue;
+        // Known tenders on pages we pass still get their details filled in later (phase 2)
+        if (opts.details && !hasFreshDetails(t.id)) needDetails.set(t.tenderNumber, t);
+        if (rows.has(key)) continue;
+        if (opts.mode === 'new' && isKnown) continue;
+        if (fresh >= opts.batchSize) break;
+        rows.set(key, row);
+        if (!isKnown) fresh++;
+        const prev = oldDetails.get(t.id);
+        if (prev) details.set(t.id, prev);
+        tenders.set(t.id, t);
+      }
+      set({ collected: tenders.size, pages: listResponses, message: `Collected ${tenders.size} of up to ${opts.batchSize} from ${portal.name}…` });
+      if (fresh >= opts.batchSize) {
+        stopReason = `batch of ${opts.batchSize} reached`;
         break;
       }
-      if (captchaRejections > seenRejects) {
-        // Portal ended the search session ("Time Exceed") and shows its CAPTCHA popup again
-        await page.waitForTimeout(800);
-        if (!(await solveWithPerson(`${portal.name} asked for the CAPTCHA again. ${tenders.size} tenders collected so far — type it to continue.`))) break;
-        seenRejects = captchaRejections;
-        set({ state: 'collecting', captchaImage: null, message: `Collecting active tenders from ${portal.name}… (${tenders.size} so far)` });
-        continue;
-      }
-      const before = listResponses;
-      const click = String(await page.evaluate(CLICK_NEXT_JS).catch(() => 'error'));
-      if (click === 'end') {
-        complete = true;
+      if (opts.mode === 'new' && pageRows.length && knownOnPage === pageRows.length) {
+        stopReason = 'caught up — the rest were already collected';
         break;
       }
-      if (click !== 'clicked') {
-        if (++stalls >= 4) {
-          set({ message: `Could not find the portal's page buttons (${click}). ${lastError}`.trim() });
-          break;
-        }
-        await page.waitForTimeout(1500);
-        continue;
+      if (expired) break;
+      const moved = await pager(forward);
+      if (moved === 'end') {
+        endOfList = true;
+        stopReason = 'reached the end of the list';
+        break;
       }
-      const got = await waitFor(() => listResponses > before || captchaRejections > seenRejects, Date.now() + 30_000);
-      if (!got) {
-        if (++stalls >= 4) {
-          set({ message: `The portal stopped answering page requests.${lastError ? ` (${lastError})` : ''}` });
-          break;
-        }
-        continue;
+      if (moved === 'stuck') {
+        stopReason = expired ? '' : `the portal stopped answering${lastError ? ` (${lastError})` : ''}`;
+        break;
       }
-      if (listResponses > before) stalls = 0;
-      set({ message: `Collected ${rows.size}${status.total ? ` of ${status.total}` : ''} listings from ${portal.name}…` });
       await page.waitForTimeout(PAGE_GAP_MS);
     }
+    if (expired) stopReason = 'the portal ended the CAPTCHA session — sync again to continue';
+
+    // 5) Phase 2 — details with whatever session is left: walk back over the pages we read,
+    //    PCMR-relevant works first on each page. Whatever is not reached is read by the next sync.
+    let detailsRead = 0;
+    if (detailsOn && needDetails.size && !expired && !closed && !cancelRequested) {
+      const relevant = (t: Tender) => (t.category !== 'Other' ? 0 : 1) + (t.estimatedValueCr >= 0.25 && t.estimatedValueCr <= 60 ? 0 : 1);
+      const back = forward === 'next' ? 'prev' : 'next';
+      const pagesLeft = new Set(visited);
+      while (detailsOn && !expired && !closed && !cancelRequested && Date.now() - started < HARD_LIMIT_MS) {
+        pagesLeft.delete(current.offset);
+        const onPage = current.rows
+          .map((r, idx) => ({ idx, t: needDetails.get(String(r.tenderId ?? '')) }))
+          .filter((x): x is { idx: number; t: Tender } => !!x.t)
+          .sort((x, y) => relevant(x.t) - relevant(y.t));
+        for (const { t } of onPage) {
+          if (!detailsOn || expired || closed || cancelRequested) break;
+          // Find the row again — the portal re-loads the page after each details visit
+          const idx = current.rows.findIndex((r) => String(r.tenderId ?? '') === t.tenderNumber);
+          if (idx < 0) continue;
+          set({ message: `Reading tender details: ${detailsRead + 1} of ${needDetails.size} (while the portal's session lasts)…` });
+          const r = await readDetails(idx);
+          if (r.details) {
+            details.set(t.id, r.details);
+            tenders.set(t.id, tenders.get(t.id) ?? t);
+            needDetails.delete(t.tenderNumber);
+            detailsRead++;
+            detailFailures = 0;
+          } else if (!expired) {
+            detailFailures++;
+            console.log(`[portal-sync] ${portal.code}: tender details not read for ${t.tenderNumber} — ${r.why || 'no data returned'} (${Math.round(r.ms / 1000)} s)`);
+          }
+          if (detailFailures >= 2 || r.ms > 20_000) {
+            detailsOn = false;
+            detailsNote = detailFailures >= 2 ? `tender details could not be read here — ${r.why || 'the portal returned no data'}` : 'tender details were too slow on this portal';
+            console.log(`[portal-sync] ${portal.code}: details stopped for this run — ${detailsNote}`);
+          }
+        }
+        if (!pagesLeft.size || !detailsOn || expired) break;
+        const moved = await pager(back);
+        if (moved !== 'moved') break;
+      }
+      if (needDetails.size) {
+        detailsNote = `${detailsNote ? `${detailsNote}; ` : ''}details read for ${detailsRead} tender${detailsRead === 1 ? '' : 's'}${expired ? ' before the portal ended the session' : ''} — ${needDetails.size} still need details, the next sync continues them`;
+      }
+      if (expired) console.log(`[portal-sync] ${portal.code}: session ended during details — ${detailsRead} read, ${needDetails.size} left for the next sync`);
+    }
+    if (!sorted) console.log(`[portal-sync] ${portal.code}: could not set "Published Date" sort — used the portal's default order`);
 
     if (cancelRequested) throw Object.assign(new Error('Cancelled.'), { code: 'CANCELLED' });
     await browser.close().catch(() => {});
     browser = null;
 
+    // 5) Save (merge — a batch never removes tenders), remember where "continue" resumes
     set({ state: 'saving', captchaImage: null, message: 'Saving tenders…' });
-    const result = await replacePortalTenders(portal.code, [...tenders.values()], complete, 'local');
-    // Send this portal's stored list to the live site (when RELAY_URL is set)
+    const withDetails = [...tenders.values()].map((t) => (details.has(t.id) ? { ...t, portalDetails: details.get(t.id) } : t));
+    const result = await replacePortalTenders(portal.code, withDetails, false, 'local');
+    if (opts.mode === 'continue') {
+      const next = endOfList ? 0 : Math.max(cursor?.offset ?? 0, lastOffset + current.rows.length);
+      await setPortalCursor(portal.code, { offset: next, total: status.total, passComplete: endOfList, updatedAt: new Date().toISOString() });
+    } else if (!cursor) {
+      await setPortalCursor(portal.code, { offset: 0, total: status.total, passComplete: false, updatedAt: new Date().toISOString() });
+    }
     const mirror = await pushToLive(portal.code);
     const sent = mirror.results.find((r) => r.key === portal.code);
     const relay = mirror.configured && sent ? (sent.ok ? `Sent to ${mirror.target}: ${sent.message}.` : `Not sent to the live site: ${sent.message}`) : undefined;
+    const detailCount = withDetails.filter((t) => t.portalDetails).length;
     set({
       state: 'done',
       collected: tenders.size,
-      complete,
+      complete: endOfList,
       added: result.added,
       updated: result.updated,
-      removed: result.removed,
+      removed: 0,
       relay,
-      message: `${portal.name}: ${tenders.size} open tenders${complete ? ' (complete list)' : ' (partial — the session stopped early; nothing was removed)'}. ${result.added} new, ${result.updated} changed${result.removed ? `, ${result.removed} withdrawn/closed removed` : ''}.`,
+      message: `${portal.name}: ${tenders.size} tenders this run (${result.added} new${opts.details ? `, ${detailCount} with details` : ''}) — ${stopReason || 'done'}. ${result.total} stored in total.${detailsNote ? ` Note: ${detailsNote}.` : ''}`,
     });
-    console.log(`[portal-sync] ${portal.code}: ${tenders.size} tenders, complete=${complete}, +${result.added} ~${result.updated} -${result.removed}${relay ? ` · ${relay}` : ''}`);
+    console.log(`[portal-sync] ${portal.code}: ${tenders.size} tenders (+${result.added}), details ${detailCount}, stop: ${stopReason}${relay ? ` · ${relay}` : ''}`);
   } catch (err) {
     await browser?.close().catch(() => {});
     browser = null;
@@ -401,7 +616,8 @@ async function run(portal: GepnicPortal) {
     // Keep whatever was collected before the stop (merged, nothing removed)
     let saved = '';
     if (tenders.size && code !== 'CANCELLED') {
-      const r = await replacePortalTenders(portal.code, [...tenders.values()], false, 'local');
+      const withDetails = [...tenders.values()].map((t) => (details.has(t.id) ? { ...t, portalDetails: details.get(t.id) } : t));
+      const r = await replacePortalTenders(portal.code, withDetails, false, 'local');
       saved = ` ${tenders.size} tenders collected before the stop were saved (${r.added} new).`;
     }
     set({
@@ -416,14 +632,20 @@ async function run(portal: GepnicPortal) {
   }
 }
 
-export function startPortalSync(code: string): PortalSyncStatus {
+export function startPortalSync(code: string, options: Partial<BatchOptions> = {}): PortalSyncStatus {
   if (['starting', 'waiting_captcha', 'checking_captcha', 'collecting', 'saving'].includes(status.state)) return { ...status, errorCode: 'BUSY' };
   const portal = gepnicPortal(code);
   if (!portal) return { ...status, state: 'error', errorCode: 'UNKNOWN_PORTAL', message: `Unknown portal "${code}".` };
+  const size = Number(options.batchSize);
+  const opts: BatchOptions = {
+    batchSize: Number.isFinite(size) && size >= 10 ? Math.min(Math.round(size), 1000) : DEFAULT_BATCH.batchSize,
+    mode: options.mode === 'continue' ? 'continue' : 'new',
+    details: options.details !== false,
+  };
   cancelRequested = false;
   inbox = null;
   status = { portalCode: portal.code, portalName: portal.name, state: 'starting', message: `Opening ${portal.name}…`, startedAt: new Date().toISOString(), captchaImage: null, total: null, collected: 0, pages: 0 };
-  void run(portal);
+  void run(portal, opts);
   return status;
 }
 

@@ -55,6 +55,7 @@ const STATE_OPTIONS: Array<{ value: StateScopeFilter; label: string; short: stri
   { value: 'TS', label: 'Telangana', short: 'Telangana', hint: 'tender.telangana.gov.in' },
   { value: 'AP', label: 'Andhra Pradesh', short: 'Andhra Pradesh', hint: 'tender.apeprocurement.gov.in' },
   { value: 'CENTRAL', label: 'Central / PSU / Banks', short: 'Central', hint: 'CPPP · etenders.gov.in (ministries, PSUs, banks, BARC)' },
+  { value: 'GEM', label: 'GeM (e-Marketplace)', short: 'GeM', hint: 'bidplus.gem.gov.in — ministries, PSUs, banks, states' },
   { value: 'IREPS', label: 'IREPS (Railways)', short: 'IREPS', hint: 'Indian Railways · SCR / Waltair — added by estimators', divider: true },
 ];
 

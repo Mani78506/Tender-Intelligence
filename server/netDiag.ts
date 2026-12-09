@@ -14,6 +14,7 @@ const TARGETS = [
   { name: 'AP eProc', jurisdiction: 'AP', url: 'https://tender.apeprocurement.gov.in/' },
   { name: 'CPPP', jurisdiction: 'CENTRAL', url: 'https://eprocure.gov.in/eprocure/app' },
   { name: 'IREPS', jurisdiction: 'IREPS', url: 'https://www.ireps.gov.in/' },
+  { name: 'GeM', jurisdiction: 'GEM', url: 'https://bidplus.gem.gov.in/all-bids' },
 ];
 
 interface Step {

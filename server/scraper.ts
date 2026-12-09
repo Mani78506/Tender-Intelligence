@@ -863,7 +863,7 @@ async function fetchStateActiveList(page: Page, portal: PortalDefinition): Promi
         if (batch.length && signatures.has(signature)) { failed ||= 'Portal repeated a page'; continue; }
         signatures.add(signature);
         for (const row of batch) {
-          const id = row.join('');
+          const id = row.join('\u0001');
           if (seen.has(id)) continue;
           seen.add(id);
           rows.push(row);
@@ -1751,6 +1751,11 @@ export interface FreshnessItem {
   status: 'live' | 'fresh' | 'stale' | 'never' | 'down';
   /** Portal is under its operator's maintenance — not expected in the daily run. */
   maintenance?: boolean;
+  /** CAPTCHA portals: where "Continue full list" resumes, and the portal's total active listings. */
+  resumeAt?: number;
+  listTotal?: number | null;
+  /** Tenders with details read from the portal. */
+  withDetails?: number;
 }
 
 const DAILY_FRESH_MS = 30 * 3600_000;
@@ -1775,6 +1780,20 @@ export async function getFreshness(dailyPortals: Array<{ code: string; name: str
     });
   }
   const syncs = state.portalSyncs ?? {};
+  // GeM: automatic (server schedule), no CAPTCHA
+  {
+    const rec = syncs.GEM;
+    const count = open.filter((t) => t.jurisdiction === 'GEM').length;
+    items.push({
+      key: 'GEM',
+      name: 'GeM — Government e-Marketplace',
+      group: 'auto',
+      region: 'India',
+      updatedAt: rec?.at ?? null,
+      count,
+      status: !rec ? 'never' : now - Date.parse(rec.at) < 3 * 3600_000 ? 'live' : 'stale',
+    });
+  }
   const daily: Array<{ code: string; name: string; state: string; maintenance?: boolean }> = [...dailyPortals, { code: 'IREPS', name: 'IREPS — Indian Railways', state: 'India' }];
   for (const d of daily) {
     const rec = syncs[d.code];
@@ -1788,6 +1807,9 @@ export async function getFreshness(dailyPortals: Array<{ code: string; name: str
       count,
       status: !rec ? 'never' : now - Date.parse(rec.at) < DAILY_FRESH_MS ? 'fresh' : 'stale',
       maintenance: d.maintenance || undefined,
+      resumeAt: state.portalCursors?.[d.code]?.offset,
+      listTotal: state.portalCursors?.[d.code]?.total ?? null,
+      withDetails: d.code === 'IREPS' ? undefined : open.filter((t) => t.portalCode === d.code && t.portalDetails).length,
     });
   }
   return items;
@@ -1817,11 +1839,39 @@ export async function getStoredSessions(): Promise<{
 /** Hosted app: a portal's stored tenders mirrored from the office PC (token-checked by the route). */
 export async function ingestMirroredPortal(code: string, jurisdiction: string, region: string, input: unknown[], complete: boolean, syncedAt?: string) {
   const now = Date.now();
-  const prefix = `gep-${code.toLowerCase()}-`;
+  const prefix = code === 'GEM' ? 'gem-' : `gep-${code.toLowerCase()}-`;
   const tenders = input
     .filter((t): t is Tender => !!t && typeof t === 'object' && typeof (t as Tender).id === 'string' && (t as Tender).id.startsWith(prefix) && (t as Tender).id.length < 120)
     .filter((t) => typeof t.title === 'string' && typeof t.tenderNumber === 'string' && Date.parse(t.closingDate) > now)
     .slice(0, 100_000)
-    .map((t) => ({ ...t, jurisdiction: jurisdiction as Tender['jurisdiction'], locationState: region, sourceMode: 'portal_session' as const, portalCode: code }));
+    .map((t) => ({ ...t, jurisdiction: jurisdiction as Tender['jurisdiction'], locationState: region, sourceMode: code === 'GEM' ? ('gem' as const) : ('portal_session' as const), portalCode: code }));
   return replacePortalTenders(code, tenders, complete, 'relay', syncedAt);
+}
+
+
+/* ------------------------------------------------------------------------------------------ */
+/* CAPTCHA-portal batches: resume position + what is already stored                             */
+/* ------------------------------------------------------------------------------------------ */
+
+export async function getPortalCursor(code: string): Promise<import('./tenderStore.ts').PortalCursor | null> {
+  await ensureLoaded();
+  return state.portalCursors?.[code] ?? null;
+}
+
+export async function setPortalCursor(code: string, cursor: import('./tenderStore.ts').PortalCursor) {
+  await ensureLoaded();
+  state = { ...state, portalCursors: { ...(state.portalCursors ?? {}), [code]: cursor } };
+  await saveState(state);
+}
+
+/** Tender numbers already stored for a portal (to stop "new tenders" runs once they are caught up). */
+export async function knownPortalTenderNumbers(code: string): Promise<Set<string>> {
+  await ensureLoaded();
+  return new Set((state.manual ?? []).filter((t) => t.portalCode === code).map((t) => t.tenderNumber));
+}
+
+/** Details already read for a portal's tenders (kept when a later batch lists the same tender again). */
+export async function storedPortalDetails(code: string): Promise<Map<string, NonNullable<Tender['portalDetails']>>> {
+  await ensureLoaded();
+  return new Map((state.manual ?? []).filter((t) => t.portalCode === code && t.portalDetails).map((t) => [t.id, t.portalDetails!]));
 }

@@ -43,6 +43,18 @@ export interface FeedState {
   portalSyncs?: Record<string, PortalSyncRecord>;
   /** Portals scraped by an office PC and relayed here (e.g. AP, which blocks foreign servers). */
   relayed?: Record<string, RelayedPortal>;
+  /** Where "Continue full list" resumes for each CAPTCHA portal. */
+  portalCursors?: Record<string, PortalCursor>;
+}
+
+export interface PortalCursor {
+  /** Next listing position to read in the portal's published-date order (0 = top). */
+  offset: number;
+  /** The portal's total active listings when last seen. */
+  total: number | null;
+  /** True once a "continue" pass reached the end of the list (it then starts again from the top). */
+  passComplete: boolean;
+  updatedAt: string;
 }
 
 export interface RelayedPortal {
@@ -240,7 +252,7 @@ export function decorate(state: FeedState): Tender[] {
       const tr = state.track[t.id];
       const first = tr ? Date.parse(tr.firstSeenAt) : NaN;
       const changedAt = tr?.closingChangedAt ? Date.parse(tr.closingChangedAt) : NaN;
-      if (t.sourceMode === 'manual' || t.sourceMode === 'ireps_session' || t.sourceMode === 'portal_session') {
+      if (t.sourceMode === 'manual' || t.sourceMode === 'ireps_session' || t.sourceMode === 'portal_session' || t.sourceMode === 'gem') {
         const changedAt = t.closingDateChangedAt ? Date.parse(t.closingDateChangedAt) : NaN;
         return { ...t, daysRemaining: daysLeft(t.closingDate, now), dateRevised: Number.isFinite(changedAt) && now - changedAt < REVISED_WINDOW_MS };
       }

@@ -21,6 +21,7 @@ import { diagnosePortals } from './server/netDiag.ts';
 import { isAdmin, registerAdminRoutes, requireAdmin } from './server/admin.ts';
 import { getQueueStatus, skipCurrent, startQueue, stopQueue } from './server/syncQueue.ts';
 import { getMirrorStatus, pushToLive, startMirror } from './server/relayMirror.ts';
+import { getGemStatus, runGemNow, startGemScheduler } from './server/gem.ts';
 import { cancelIrepsSession, getIrepsSession, irepsLogin, irepsOtp, irepsRefreshCaptcha, startIrepsSession } from './server/irepsSession.ts';
 import { cancelPortalSync, getPortalSyncStatus, listGepnicPortals, refreshPortalCaptcha, startPortalSync, submitPortalCaptcha } from './server/gepnicAssisted.ts';
 import { gepnicPortal } from './server/gepnicPortals.ts';
@@ -148,7 +149,10 @@ async function startServer() {
     res.setHeader('Cache-Control', 'no-store');
     res.json(getQueueStatus());
   });
-  app.post('/api/sync/queue', requireAdmin, (req, res) => res.json(startQueue(Array.isArray(req.body?.codes) ? req.body.codes.map(String) : [])));
+  app.post('/api/sync/queue', requireAdmin, (req, res) => {
+    const o = req.body?.options ?? {};
+    res.json(startQueue(Array.isArray(req.body?.codes) ? req.body.codes.map(String) : [], { batchSize: Number(o.batchSize) || undefined, mode: o.mode === 'continue' ? 'continue' : 'new', details: o.details !== false }));
+  });
   app.post('/api/sync/queue/skip', requireAdmin, (_req, res) => res.json(skipCurrent()));
   app.post('/api/sync/queue/stop', requireAdmin, async (_req, res) => res.json(await stopQueue()));
   // Mirror to the live site (office PC → Render): status and "send now"
@@ -157,6 +161,15 @@ async function startServer() {
     res.json(getMirrorStatus());
   });
   app.post('/api/relay/push', requireAdmin, async (_req, res) => res.json(await pushToLive()));
+  // GeM (no CAPTCHA): status and "collect now" (admin)
+  app.get('/api/gem/status', requireAdmin, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(getGemStatus());
+  });
+  app.post('/api/gem/run', requireAdmin, (_req, res) => {
+    void runGemNow();
+    res.status(202).json(getGemStatus());
+  });
   // When each source was last updated (shown to everyone)
   app.get('/api/freshness', async (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -216,6 +229,13 @@ async function startServer() {
   app.post('/api/portals/ingest', express.json({ limit: '80mb' }), async (req, res) => {
     if (!tokenOk(req)) {
       res.status(401).json({ error: 'Invalid or missing token (set REFRESH_TOKEN here and the same value as RELAY_TOKEN on the PC).' });
+      return;
+    }
+    // GeM mirrored from the office PC (only needed if this server cannot reach GeM itself)
+    if (String(req.body?.portalCode ?? '').toUpperCase() === 'GEM' && Array.isArray(req.body?.tenders)) {
+      const result = await ingestMirroredPortal('GEM', 'GEM', 'India', req.body.tenders, false, typeof req.body?.syncedAt === 'string' ? req.body.syncedAt : undefined);
+      console.log(`[mirror] received GEM: ${result.total} bids (+${result.added})`);
+      res.json(result);
       return;
     }
     const portal = gepnicPortal(String(req.body?.portalCode ?? ''));
@@ -503,6 +523,7 @@ async function startServer() {
     // Background portal scraping on a schedule (AUTO_REFRESH_MINUTES, default 15; 0 = off)
     void startAutoRefresh().catch((err) => console.error('[feed] Scheduler failed to start:', err));
     startMirror();
+    startGemScheduler();
   });
 }
 

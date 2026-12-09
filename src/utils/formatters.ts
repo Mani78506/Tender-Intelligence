@@ -82,6 +82,12 @@ export function getJurisdictionMeta(jurisdiction: Jurisdiction, state?: string):
   badgeClass: string;
 } {
   switch (jurisdiction) {
+    case 'GEM':
+      return {
+        code: 'GeM',
+        label: 'GeM — Government e-Marketplace',
+        badgeClass: 'bg-orange-50 text-orange-800 border border-orange-200',
+      };
     case 'STATE':
       return {
         code: (state && STATE_CODES[state]) || 'ST',

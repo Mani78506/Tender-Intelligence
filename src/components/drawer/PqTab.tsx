@@ -285,7 +285,9 @@ export function TechnicalEligibility({
         </div>
       ) : rows.length === 0 ? (
         <div className="px-4 py-3.5 text-[12px] leading-relaxed text-slate-500">
-          {nit?.quantitiesClausePresent
+          {nit?.engine === 'portal'
+            ? 'Minimum quantities are in the NIT documents, which this portal releases only after its own CAPTCHA. Open the NIT on the portal and '
+            : nit?.quantitiesClausePresent
             ? 'The NIT has a quantities clause but no amounts could be read — see the notes above, or '
             : nit
               ? 'This NIT sets no minimum quantities — technical eligibility rests on similar-works experience. '

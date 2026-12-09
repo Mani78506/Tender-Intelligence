@@ -47,6 +47,10 @@ export function SyncCenter({ onImported, onOpenIreps }: { onImported: () => void
   const [queue, setQueue] = useState<Queue | null>(null);
   const [selected, setSelected] = useState<Set<string> | null>(null);
   const [showSummary, setShowSummary] = useState(false);
+  // One CAPTCHA = one batch
+  const [batchSize, setBatchSize] = useState(300);
+  const [mode, setMode] = useState<'new' | 'continue'>('new');
+  const [withDetails, setWithDetails] = useState(true);
   const wasRunning = useRef(false);
 
   const daily = useMemo(() => (items ?? []).filter((i) => i.group === 'daily' && i.key !== 'IREPS'), [items]);
@@ -98,7 +102,7 @@ export function SyncCenter({ onImported, onOpenIreps }: { onImported: () => void
   const start = async (codes: string[]) => {
     if (!codes.length) return;
     setShowSummary(false);
-    setQueue((await post('/api/sync/queue', { codes })) as Queue);
+    setQueue((await post('/api/sync/queue', { codes, options: { batchSize, mode, details: withDetails } })) as Queue);
     wasRunning.current = true;
   };
 
@@ -146,7 +150,7 @@ export function SyncCenter({ onImported, onOpenIreps }: { onImported: () => void
             <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-4 py-3">
               <div>
                 <h2 className="text-[13px] font-semibold text-slate-900">Daily portals</h2>
-                <p className="text-[11.5px] text-slate-500">About one CAPTCHA per portal. Keep this page open while it runs.</p>
+                <p className="text-[11.5px] text-slate-500">One CAPTCHA per portal per run. Keep this page open while it runs.</p>
               </div>
               <div className="flex items-center gap-3">
                 <div className="flex items-center gap-1 text-[11.5px] text-slate-500">
@@ -174,6 +178,50 @@ export function SyncCenter({ onImported, onOpenIreps }: { onImported: () => void
                 </button>
               </div>
             </header>
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-2 border-b border-slate-100 bg-slate-50/60 px-4 py-2.5 text-[12px]">
+              <div className="flex items-center gap-2">
+                <span className="text-slate-500">Each CAPTCHA collects</span>
+                <div role="radiogroup" aria-label="Tenders per CAPTCHA" className="inline-flex overflow-hidden rounded-md ring-1 ring-inset ring-slate-200">
+                  {[100, 300, 500].map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      role="radio"
+                      aria-checked={batchSize === n}
+                      onClick={() => setBatchSize(n)}
+                      className={`h-7 px-2.5 font-mono text-[11.5px] tabular-nums ${batchSize === n ? 'bg-slate-900 text-white' : 'bg-white text-slate-600 hover:bg-slate-50'}`}
+                    >
+                      {n}
+                    </button>
+                  ))}
+                </div>
+                <span className="text-slate-500">tenders</span>
+              </div>
+              <div role="radiogroup" aria-label="Which tenders" className="inline-flex overflow-hidden rounded-md ring-1 ring-inset ring-slate-200">
+                {(
+                  [
+                    ['new', 'Newest first', 'Newest published first; stops once it reaches tenders already collected. Use daily.'],
+                    ['continue', 'Continue full list', 'Carries on from where the last "continue" run stopped, until the whole list is in.'],
+                  ] as const
+                ).map(([v, l, hint]) => (
+                  <button
+                    key={v}
+                    type="button"
+                    role="radio"
+                    aria-checked={mode === v}
+                    title={hint}
+                    onClick={() => setMode(v)}
+                    className={`h-7 px-2.5 text-[11.5px] font-medium ${mode === v ? 'bg-indigo-600 text-white' : 'bg-white text-slate-600 hover:bg-slate-50'}`}
+                  >
+                    {l}
+                  </button>
+                ))}
+              </div>
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-slate-600" title="Opens each tender's details page in the same session (no extra CAPTCHA): EMD, period, location, equipment, document list">
+                <input id="sync-details" type="checkbox" checked={withDetails} onChange={(e) => setWithDetails(e.target.checked)} className="h-3.5 w-3.5 accent-indigo-600" />
+                Read tender details <span className="text-slate-400">(EMD, period, equipment — slower)</span>
+              </label>
+            </div>
             {!items ? (
               <p className="px-4 py-6 text-center text-[12px] text-slate-500">Loading portals…</p>
             ) : (
@@ -209,6 +257,13 @@ export function SyncCenter({ onImported, onOpenIreps }: { onImported: () => void
                               <span className="font-medium text-slate-900">{p.name}</span>
                               <span className="ml-2 text-[11px] text-slate-500">{p.region === 'India' ? 'Central' : p.region}</span>
                               {p.maintenance && <span className="ml-2 text-[10.5px] text-slate-400" title="NIC shows an emergency-maintenance notice on this portal. Sync it by hand once it is back.">· NIC maintenance</span>}
+                              {p.listTotal ? (
+                                <span className="mt-0.5 block text-[10.5px] text-slate-500">
+                                  {p.count.toLocaleString('en-IN')} of ~{p.listTotal.toLocaleString('en-IN')} on the portal
+                                  {p.withDetails ? ` · ${p.withDetails.toLocaleString('en-IN')} with details` : ''}
+                                  {p.resumeAt ? ` · continue from #${(p.resumeAt + 1).toLocaleString('en-IN')}` : ''}
+                                </span>
+                              ) : null}
                             </label>
                           </td>
                           <td className="py-2 pr-4 text-right font-mono tabular-nums text-slate-700">{p.updatedAt ? p.count.toLocaleString('en-IN') : '—'}</td>
@@ -262,8 +317,8 @@ export function SyncCenter({ onImported, onOpenIreps }: { onImported: () => void
                   <Zap className="h-4 w-4" />
                 </span>
                 <div>
-                  <h2 className="text-[13px] font-semibold text-slate-900">Automatic — every 15 minutes</h2>
-                  <p className="text-[11.5px] leading-snug text-slate-500">No CAPTCHA. Nothing to do here.</p>
+                  <h2 className="text-[13px] font-semibold text-slate-900">Automatic — no CAPTCHA</h2>
+                  <p className="text-[11.5px] leading-snug text-slate-500">TS and AP every 15 minutes, GeM every 30 minutes. Nothing to do here.</p>
                 </div>
               </div>
               <ul className="mt-3 space-y-1.5 border-t border-slate-100 pt-3">
@@ -273,8 +328,11 @@ export function SyncCenter({ onImported, onOpenIreps }: { onImported: () => void
                       <span className={`h-1.5 w-1.5 rounded-full ${a.status === 'live' ? 'bg-emerald-500' : a.status === 'down' ? 'bg-red-500' : 'bg-amber-500'}`} />
                       {a.name}
                     </span>
-                    <span className="text-[11.5px] text-slate-500">
-                      <span className="font-mono tabular-nums">{a.count.toLocaleString('en-IN')}</span> · {a.status === 'down' ? 'not reachable now' : whenLabel(a.updatedAt)}
+                    <span className="flex items-center gap-2 text-[11.5px] text-slate-500">
+                      <span>
+                        <span className="font-mono tabular-nums">{a.count.toLocaleString('en-IN')}</span> · {a.status === 'down' ? 'not reachable now' : whenLabel(a.updatedAt)}
+                      </span>
+                      {a.key === 'GEM' && <GemNow onDone={() => void reload()} />}
                     </span>
                   </li>
                 ))}
@@ -538,5 +596,28 @@ function LiveSiteBar({ refreshKey }: { refreshKey: string }) {
         Send to live site now
       </button>
     </section>
+  );
+}
+
+/** Admin: collect GeM bids now instead of waiting for the next scheduled run. */
+function GemNow({ onDone }: { onDone: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const run = async () => {
+    setBusy(true);
+    await post('/api/gem/run').catch(() => {});
+    // Poll until the run finishes (usually under a minute once caught up)
+    for (let i = 0; i < 120; i++) {
+      await new Promise((r) => setTimeout(r, 3000));
+      const st = (await fetch('/api/gem/status', { cache: 'no-store' }).then((r) => r.json()).catch(() => null)) as { running?: boolean } | null;
+      if (st && !st.running) break;
+    }
+    setBusy(false);
+    onDone();
+  };
+  return (
+    <button type="button" onClick={() => void run()} disabled={busy} className="inline-flex items-center gap-1 font-medium text-indigo-600 hover:text-indigo-800 disabled:text-slate-400">
+      {busy ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
+      {busy ? 'Collecting…' : 'Collect now'}
+    </button>
   );
 }

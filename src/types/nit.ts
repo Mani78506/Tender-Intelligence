@@ -17,7 +17,7 @@ export interface NitDetails {
   fetchedAt: string;
   status: 'ready' | 'unsupported' | 'error';
   /** How the clauses were read. */
-  engine: 'gemini' | 'rules' | 'none';
+  engine: 'gemini' | 'rules' | 'none' | 'portal';
   message?: string;
   /** Gemini was busy / unavailable — rule-based values shown; re-read automatically later. */
   aiPending?: boolean;
@@ -44,4 +44,8 @@ export interface NitDetails {
   bidCapacityFormula: string | null;
   equipment: Array<{ item: string; qty: string }>;
   notes: string[];
+  /** CAPTCHA portals: every labelled value from the portal's details page. */
+  portalFacts?: Array<{ label: string; value: string }>;
+  /** CAPTCHA portals: document names; downloading them needs the portal's CAPTCHA. */
+  portalDocuments?: string[];
 }

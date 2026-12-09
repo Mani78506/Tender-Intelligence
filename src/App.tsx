@@ -498,6 +498,7 @@ export default function App() {
       AP: tenders.filter((t) => t.jurisdiction === 'AP').length,
       CENTRAL: tenders.filter((t) => t.jurisdiction === 'CENTRAL').length,
       IREPS: tenders.filter((t) => t.jurisdiction === 'IREPS').length,
+      GEM: tenders.filter((t) => t.jurisdiction === 'GEM').length,
       ALL: tenders.length,
     };
   }, [tenders, stateScopedTenders]);
