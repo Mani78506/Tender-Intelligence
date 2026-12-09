@@ -11,6 +11,10 @@
  */
 import { gzipSync } from 'node:zlib';
 import { getStoredSessions } from './scraper.ts';
+import { nitEntriesForMirror } from './nitFetch.ts';
+
+/** Last time NIT readings reached the live site (a NIT-only push sends what was read since). */
+let lastNitPushAt = 0;
 
 const EVERY_MS = 30 * 60_000;
 
@@ -59,7 +63,7 @@ async function send(path: string, body: unknown): Promise<{ ok: boolean; message
       signal: AbortSignal.timeout(120_000),
     });
     const j = (await res.json().catch(() => ({}))) as { error?: string; total?: number; added?: number };
-    if (res.ok) return { ok: true, message: typeof j.total === 'number' ? `${j.total} stored on the live site` : 'Received by the live site' };
+    if (res.ok) return { ok: true, message: typeof j.total === 'number' ? `${j.total} stored on the live site` : typeof (j as { stored?: number }).stored === 'number' ? `${(j as { stored?: number }).stored} new or updated on the live site` : 'Received by the live site' };
     if (res.status === 401) return { ok: false, message: 'The live site refused the token — RELAY_TOKEN must equal REFRESH_TOKEN on Render.' };
     if (res.status === 404) return { ok: false, message: 'The live site does not have this feature yet — redeploy it with the latest code.' };
     return { ok: false, message: j.error ?? `HTTP ${res.status}` };
@@ -68,7 +72,7 @@ async function send(path: string, body: unknown): Promise<{ ok: boolean; message
   }
 }
 
-/** Send stored portal data to the live site. `only` limits it to one source ("IREPS" or a portal code). */
+/** Send stored portal data to the live site. `only` limits it to one source ("IREPS", "NIT" or a portal code). */
 export function pushToLive(only?: string): Promise<MirrorStatus> {
   if (!config()) return Promise.resolve(getMirrorStatus());
   if (pushing) return pushing;
@@ -85,6 +89,16 @@ export function pushToLive(only?: string): Promise<MirrorStatus> {
     if ((!only || only === 'IREPS') && stored.ireps.tenders.length) {
       const r = await send('/api/ireps/relay', { syncedAt: stored.ireps.syncedAt, tenders: stored.ireps.tenders });
       results.push({ key: 'IREPS', count: stored.ireps.tenders.length, ok: r.ok, message: r.message, at: at() });
+    }
+    // NIT readings (requirements + eligibility inputs), so the live site needs no portal access for them
+    if (!only || only === 'NIT') {
+      const startedAt = Date.now();
+      const entries = await nitEntriesForMirror(only === 'NIT' ? lastNitPushAt - 60_000 : 0);
+      if (entries.length) {
+        const r = await send('/api/nit/ingest', { entries });
+        results.push({ key: 'NIT', count: entries.length, ok: r.ok, message: r.message, at: at() });
+        if (r.ok) lastNitPushAt = startedAt;
+      }
     }
     // Keep earlier results for sources not sent this time
     const merged = new Map(status.results.map((r) => [r.key, r]));

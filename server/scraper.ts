@@ -1230,6 +1230,17 @@ export async function fetchLiveOrCachedTenders(forceRefresh = false): Promise<Li
   return buildResponse();
 }
 
+/** Tenders currently shown to users (scraped + relayed + portal sessions), without starting a sync. */
+export async function getCurrentTenders(): Promise<Tender[]> {
+  await ensureLoaded();
+  return decorate(state);
+}
+
+/** Hosted app: true when this portal reaches us through the office PC relay (we cannot open it ourselves). */
+export function isRelayedHere(jurisdiction: string): boolean {
+  return relayedPortals().has(jurisdiction.toUpperCase());
+}
+
 /** Used by the external trigger endpoint (Render cron / uptime pinger). */
 export async function triggerRefresh(minAgeMs: number): Promise<{ started: boolean; feed: FeedMeta }> {
   await ensureLoaded();

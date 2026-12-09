@@ -1,5 +1,7 @@
 import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
-import { AlertTriangle, ArrowUpDown, Bookmark, CalendarClock, CheckCircle2, Download, ExternalLink, History, Loader2, LogIn, Plus, RefreshCw, SearchX, TrainFront, X } from 'lucide-react';
+import { AlertTriangle, ArrowUpDown, Bookmark, CalendarClock, CheckCircle2, Download, ExternalLink, History, Loader2, LogIn, Plus, RefreshCw, SearchX, ShieldCheck, TrainFront, X } from 'lucide-react';
+import type { NitSummary } from '../types/nit';
+import type { PqFilter, PqMatch } from '../utils/pqMatch';
 import { isAssistedActive, type AssistedStatus } from '../types/ireps';
 import { Dropdown, type DropdownOption } from './Dropdown';
 import type { DrawerTab, Tender } from '../types/tender';
@@ -55,6 +57,15 @@ interface TenderTableProps {
   onAssistedSync: () => void;
   onAssistedCancel: () => void;
   onAssistedDismiss: () => void;
+  /** PQ verdict per tender (NIT reading × PCMR company data). */
+  pqMatches: Map<string, PqMatch>;
+  /** Tenders whose NIT has been read. */
+  nitRead: Map<string, NitSummary>;
+  pqFilter: PqFilter;
+  pqCounts: Record<Exclude<PqFilter, 'ALL'>, number>;
+  onPqFilterChange: (value: PqFilter) => void;
+  /** PCMR turnover or certificates are on file (otherwise verdicts cannot be worked out). */
+  companyReady: boolean;
 }
 
 const STATE_PILL: Record<Tender['jurisdiction'], string> = {
@@ -73,6 +84,7 @@ const TH = 'sticky top-0 z-10 bg-slate-50 py-2 px-3 text-[10.5px] font-semibold 
 export function TenderTable({
   title, totalCount, tenders, loading, sortBy, onSortChange, isSearching, onExportCsv, shortlistedIds, onToggleShortlist,
   onOpenTender, selectedTenderId, hasActiveFilters, onResetFilters, highlight, resultKey, pendingUpdate, onApplyUpdate, irepsMode, canManage, onAddIreps, assisted, onAssistedSync, onAssistedCancel, onAssistedDismiss,
+  pqMatches, nitRead, pqFilter, pqCounts, onPqFilterChange, companyReady,
 }: TenderTableProps) {
   // Incremental rendering: only PAGE rows at first, more as the sentinel scrolls into view.
   const [limit, setLimit] = useState(PAGE);
@@ -135,6 +147,25 @@ export function TenderTable({
                 <Plus className="h-3.5 w-3.5" /> Add IREPS tender
               </button>
             </>
+          )}
+          {(pqCounts.NIT_READ > 0 || pqFilter !== 'ALL') && (
+            <Dropdown
+              label="PQ eligibility"
+              prefix="PQ:"
+              icon={ShieldCheck}
+              size="sm"
+              align="right"
+              menuWidth={270}
+              value={pqFilter}
+              options={[
+                { value: 'ALL', label: 'All tenders', short: 'All' },
+                { value: 'ELIGIBLE', label: 'PCMR qualifies', short: 'Qualifies', hint: 'Every NIT criterion met by PCMR', count: pqCounts.ELIGIBLE },
+                { value: 'SHORT', label: 'Short on a criterion', short: 'Short', hint: 'Turnover, similar work, capacity or quantities short — JV?', count: pqCounts.SHORT },
+                { value: 'CHECK', label: 'Needs a check', short: 'Check', hint: companyReady ? 'Nothing short; tender value or company data missing' : 'Add PCMR turnover + certificates in Company', count: pqCounts.CHECK },
+                { value: 'NIT_READ', label: 'NIT read', short: 'NIT read', hint: 'Requirements already read from the tender documents', count: pqCounts.NIT_READ, divider: true },
+              ]}
+              onChange={onPqFilterChange}
+            />
           )}
           <Dropdown
             label="Sort tenders"
@@ -266,6 +297,9 @@ export function TenderTable({
                     onOpen={onOpenTender}
                     onToggleShortlist={onToggleShortlist}
                     highlight={highlight}
+                    pq={pqMatches.get(tender.id)}
+                    nitRead={nitRead.has(tender.id)}
+                    companyReady={companyReady}
                   />
                 ))}
                 {visible.length < tenders.length && (
@@ -286,10 +320,19 @@ export function TenderTable({
 
 const TD = 'py-2.5 px-3 align-top border-b border-slate-200/70';
 
+const PQ_BADGE: Record<PqMatch['status'], string> = {
+  eligible: 'bg-emerald-50 text-emerald-700 ring-emerald-200',
+  short: 'bg-red-50 text-red-700 ring-red-200',
+  check: 'bg-amber-50 text-amber-800 ring-amber-200',
+};
+
 const TenderRow = memo(function TenderRow({
-  tender, selected, shortlisted, onOpen, onToggleShortlist, highlight,
+  tender, selected, shortlisted, onOpen, onToggleShortlist, highlight, pq, nitRead, companyReady,
 }: {
   highlight: string[];
+  pq: PqMatch | undefined;
+  nitRead: boolean;
+  companyReady: boolean;
   tender: Tender;
   selected: boolean;
   shortlisted: boolean;
@@ -373,12 +416,27 @@ const TenderRow = memo(function TenderRow({
         <div className={`whitespace-nowrap font-mono text-[12px] ${amount === 'Refer NIT' ? 'text-slate-400' : 'font-semibold text-slate-900'}`}>
           {amount}
         </div>
-        {hasPublishedValue(tender.estimatedValueCr) && tender.eligibility === 'DIRECT_ELIGIBLE' && (
+        {pq && companyReady ? (
+          <span
+            title={['PQ check from the NIT (indicative — open for details):', ...pq.lines].join(String.fromCharCode(10))}
+            className={`mt-1 inline-block max-w-full truncate rounded px-1.5 py-px text-[10px] font-semibold ring-1 ring-inset ${PQ_BADGE[pq.status]}`}
+          >
+            {pq.label}
+          </span>
+        ) : nitRead ? (
+          <span
+            title={companyReady ? 'NIT read — open the tender for its requirements' : "NIT requirements read. Add PCMR's turnover and completion certificates (Company) to see whether PCMR qualifies."}
+            className="mt-1 inline-block rounded bg-slate-50 px-1.5 py-px text-[10px] font-semibold text-slate-600 ring-1 ring-inset ring-slate-200"
+          >
+            NIT read
+          </span>
+        ) : null}
+        {!nitRead && hasPublishedValue(tender.estimatedValueCr) && tender.eligibility === 'DIRECT_ELIGIBLE' && (
           <span title="Within PCMR direct turnover band (indicative)" className="mt-1 inline-block rounded bg-emerald-50 px-1.5 py-px text-[10px] font-semibold text-emerald-700 ring-1 ring-inset ring-emerald-200">
             Eligible
           </span>
         )}
-        {hasPublishedValue(tender.estimatedValueCr) && tender.eligibility === 'JV_RECOMMENDED' && (
+        {!nitRead && hasPublishedValue(tender.estimatedValueCr) && tender.eligibility === 'JV_RECOMMENDED' && (
           <span title="Above direct band — JV partner recommended (indicative)" className="mt-1 inline-block rounded bg-amber-50 px-1.5 py-px text-[10px] font-semibold text-amber-800 ring-1 ring-inset ring-amber-200">
             JV
           </span>

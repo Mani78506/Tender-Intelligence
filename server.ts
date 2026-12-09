@@ -16,7 +16,8 @@ import { EMPANELED_VENDORS } from './server/data/vendors.ts';
 import type { RfqDispatchRecord, Tender, TenderAIAnalysis } from './src/types/tender.ts';
 import { extractDocument, ExtractionError } from './server/docExtract.ts';
 import { cancelAssistedSync, getAssistedStatus, startAssistedSync } from './server/irepsAssisted.ts';
-import { getNitDetails } from './server/nitFetch.ts';
+import { getNitDetails, ingestNitEntries, nitSummariesFor } from './server/nitFetch.ts';
+import { getNitPrefetchStatus, runNitPrefetch, startNitPrefetch } from './server/nitPrefetch.ts';
 import { diagnosePortals } from './server/netDiag.ts';
 import { isAdmin, registerAdminRoutes, requireAdmin } from './server/admin.ts';
 import { getQueueStatus, skipCurrent, startQueue, stopQueue } from './server/syncQueue.ts';
@@ -56,7 +57,7 @@ async function startServer() {
   // Default 1 MB JSON limit; document upload route below parses its own larger body.
   const smallJson = express.json({ limit: '1mb' });
   // Uploads with their own (larger) limits parse their bodies on the route itself
-  app.use((req, res, next) => (req.path === '/api/documents/extract' || req.path === '/api/portals/ingest' || req.path === '/api/tenders/relay' || req.path === '/api/ireps/relay' ? next() : smallJson(req, res, next)));
+  app.use((req, res, next) => (req.path === '/api/documents/extract' || req.path === '/api/portals/ingest' || req.path === '/api/tenders/relay' || req.path === '/api/ireps/relay' || req.path === '/api/nit/ingest' ? next() : smallJson(req, res, next)));
   registerAdminRoutes(app);
 
   // Basic security headers compatible with iframe preview
@@ -287,6 +288,34 @@ async function startServer() {
       console.error('Error in /api/tenders/:id/nit:', error);
       res.status(500).json({ error: 'Could not read the NIT for this tender.' });
     }
+  });
+
+  // NIT readings for the list: requirements per tender, tested against PCMR's company data in the browser
+  app.get('/api/nit/summaries', async (_req, res) => {
+    try {
+      const feed = await fetchLiveOrCachedTenders(false);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ summaries: await nitSummariesFor(feed.tenders), prefetch: getNitPrefetchStatus() });
+    } catch (error) {
+      console.error('Error in /api/nit/summaries:', error);
+      res.status(500).json({ error: 'Could not list NIT readings.' });
+    }
+  });
+  app.post('/api/nit/prefetch/run', requireAdmin, (_req, res) => res.json(runNitPrefetch('manual')));
+
+  // Mirror: NIT readings made on the office PC (AP cannot be opened from this server)
+  app.post('/api/nit/ingest', express.json({ limit: '40mb' }), async (req, res) => {
+    if (!tokenOk(req)) {
+      res.status(401).json({ error: 'Invalid or missing token (RELAY_TOKEN on the PC must equal REFRESH_TOKEN here).' });
+      return;
+    }
+    if (!Array.isArray(req.body?.entries)) {
+      res.status(400).json({ error: 'Expected { entries[] }.' });
+      return;
+    }
+    const result = await ingestNitEntries(req.body.entries);
+    console.log(`[mirror] received NIT readings: ${result.stored} stored, ${result.skipped} skipped`);
+    res.json(result);
   });
 
   // Health check for Render
@@ -524,6 +553,8 @@ async function startServer() {
     void startAutoRefresh().catch((err) => console.error('[feed] Scheduler failed to start:', err));
     startMirror();
     startGemScheduler();
+    // Office PC: readings made here go to the live site straight away
+    startNitPrefetch(() => void pushToLive('NIT'));
   });
 }
 

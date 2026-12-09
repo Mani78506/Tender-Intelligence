@@ -37,6 +37,8 @@ import { SyncCenter } from './components/SyncCenter';
 import { isDue, useFreshness } from './components/DataSources';
 import { loadAlertMode, notifyNewTenders, saveAlertMode, type AlertMode } from './utils/alerts';
 import { AddIrepsTender } from './components/AddIrepsTender';
+import { matchTender, pqFilterMatches, type PqFilter, type PqMatch } from './utils/pqMatch';
+import { useNitSummaries } from './utils/useNitSummaries';
 import { isAssistedActive, type AssistedStatus } from './types/ireps';
 
 const SHORTLIST_STORAGE_KEY = 'pcmr_shortlisted_tender_ids_v1';
@@ -175,6 +177,7 @@ export default function App() {
   const [eligibilityFilter, setEligibilityFilter] = useState<'ALL' | EligibilityStatus>('ALL');
   const [categoryFilter, setCategoryFilter] = useState<'ALL' | TenderCategory>('ALL');
   const [closingSoonOnly, setClosingSoonOnly] = useState(false);
+  const [pqFilter, setPqFilter] = useState<PqFilter>('ALL');
   const [sortBy, setSortBy] = useState<SortOption>('NEWEST');
 
   // Shortlist persistence
@@ -503,6 +506,28 @@ export default function App() {
     };
   }, [tenders, stateScopedTenders]);
 
+  // NIT readings (read in the background after each scrape) tested against PCMR's company data
+  const nitSummaries = useNitSummaries(feedMeta?.version ?? null);
+  const pqMatches = useMemo(() => {
+    const out = new Map<string, PqMatch>();
+    for (const t of tenders) {
+      const s = nitSummaries.get(t.id);
+      const m = s ? matchTender(t, company.data, s) : null;
+      if (m) out.set(t.id, m);
+    }
+    return out;
+  }, [tenders, nitSummaries, company.data]);
+  const pqCounts = useMemo(() => {
+    const c = { ELIGIBLE: 0, SHORT: 0, CHECK: 0, NIT_READ: 0 };
+    for (const t of tenders) {
+      if (!nitSummaries.has(t.id)) continue;
+      c.NIT_READ++;
+      const m = pqMatches.get(t.id);
+      if (m) c[m.status === 'eligible' ? 'ELIGIBLE' : m.status === 'short' ? 'SHORT' : 'CHECK']++;
+    }
+    return c;
+  }, [tenders, nitSummaries, pqMatches]);
+
   // Fully filtered + sorted rows for the Tender Table
   const filteredTenders = useMemo(() => {
     let list = tenders;
@@ -539,6 +564,9 @@ export default function App() {
     }
     if (closingSoonOnly) {
       list = list.filter((t) => t.daysRemaining <= 7);
+    }
+    if (pqFilter !== 'ALL') {
+      list = list.filter((t) => pqFilterMatches(pqFilter, pqMatches.get(t.id), nitSummaries.has(t.id)));
     }
 
     if (parsedQuery.terms.length) {
@@ -599,6 +627,9 @@ export default function App() {
     searchIndex,
     relevanceRank,
     sortBy,
+    pqFilter,
+    pqMatches,
+    nitSummaries,
   ]);
 
   const availableDistricts = useMemo(() => {
@@ -650,6 +681,7 @@ export default function App() {
     categoryFilter !== 'ALL' ||
     valueBand !== 'ALL' ||
     closingSoonOnly ||
+    pqFilter !== 'ALL' ||
     searchQuery.trim().length > 0;
 
   const handleResetFilters = () => {
@@ -658,6 +690,7 @@ export default function App() {
     setEligibilityFilter('ALL');
     setCategoryFilter('ALL');
     setClosingSoonOnly(false);
+    setPqFilter('ALL');
     setSearchQuery('');
     setValueBand('ALL');
     setSortBy((s) => (s === 'BEST_MATCH' ? 'NEWEST' : s));
@@ -896,8 +929,14 @@ export default function App() {
                 onAssistedDismiss={() => setAssisted(null)}
                 pendingUpdate={pendingFeed ? { added: pendingFeed.added.length, revised: pendingFeed.revised.length, removed: pendingFeed.removed } : null}
                 onApplyUpdate={applyPendingFeed}
+                pqMatches={pqMatches}
+                nitRead={nitSummaries}
+                pqFilter={pqFilter}
+                pqCounts={pqCounts}
+                onPqFilterChange={setPqFilter}
+                companyReady={company.data.turnover.some((v) => Number(v) > 0) || company.data.certificates.length > 0}
                 highlight={parsedQuery.highlight}
-                resultKey={`${activeView}|${stateScope}|${valueBand}|${categoryFilter}|${sortBy}|${parsedQuery.terms.join(' ')}`}
+                resultKey={`${activeView}|${stateScope}|${valueBand}|${categoryFilter}|${sortBy}|${pqFilter}|${parsedQuery.terms.join(' ')}`}
               />
             </div>
           )}

@@ -30,6 +30,12 @@ services:
         value: "1"
       - key: GEM_REFRESH_MINUTES # GeM bids (no CAPTCHA) collected on this schedule; 0 = off
         value: "30"
+      - key: NIT_PREFETCH_MINUTES # TS NITs read in the background after scraping (AP comes from the office PC); 0 = only on open
+        value: "15"
+      - key: NIT_PREFETCH_PER_RUN # tenders per run (one browser on the free plan — keep small)
+        value: "8"
+      - key: NIT_PREFETCH_PER_DAY # Gemini calls per day for background reading
+        value: "150"
       - key: TZ # portal dates are IST
         value: Asia/Kolkata
       - key: DATA_DIR

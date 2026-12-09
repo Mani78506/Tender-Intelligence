@@ -92,6 +92,11 @@ export function normalizeQty(quantity: number | null, unit: string | null, mapsT
   if (quantity === null || !mapsTo) return null;
   const u = (unit || '').toLowerCase();
   if (mapsTo === 'DI/RCC Pipes (RMT)' && /^km/.test(u)) return quantity * 1000;
+  // Steel is often stated in kg or quintals in the NIT; PCMR's bucket is MT
+  if (mapsTo === 'TMT Steel (MT)') {
+    if (/^(kg|kilo)/.test(u)) return quantity / 1000;
+    if (/^(qtl|quintal)/.test(u)) return quantity / 10;
+  }
   return quantity;
 }
 

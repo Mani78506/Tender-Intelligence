@@ -49,3 +49,27 @@ export interface NitDetails {
   /** CAPTCHA portals: document names; downloading them needs the portal's CAPTCHA. */
   portalDocuments?: string[];
 }
+
+/**
+ * Compact NIT reading used for the eligibility badge in the tender list (one per read tender).
+ * Built from NitDetails on the server; the client tests it against PCMR's company data.
+ */
+export interface NitSummary {
+  tenderId: string;
+  fetchedAt: string;
+  status: NitDetails['status'];
+  engine: NitDetails['engine'];
+  aiPending?: boolean;
+  /** Documents actually read (0 = detail page only). */
+  docsRead: number;
+  periodMonths: number | null;
+  emdRupees: number | null;
+  experienceYears: number | null;
+  similarWorkValueCr: number | null;
+  similarWorkClause: NitDetails['similarWorkClause'];
+  turnoverRequirementCr: number | null;
+  liquidAssetsCr: number | null;
+  bidCapacityMultiplier: number | null;
+  /** NIT minimum quantity per PCMR bucket, e.g. { "Concrete (CUM)": "1200" }. */
+  requiredQty: Record<string, string>;
+}

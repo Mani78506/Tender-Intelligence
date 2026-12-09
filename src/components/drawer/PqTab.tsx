@@ -7,6 +7,7 @@ import { computeBidFinancials, formatLakhs, formatTenderAmount, hasPublishedValu
 import { num } from '../../utils/pq';
 import { effectiveQuantities, QUANTITY_KEYS } from '../../utils/company';
 import { NitPanel, useNit } from './NitPanel';
+import { requirementsFromNit } from '../../utils/nitSummary';
 
 const QUOTE_PRESETS = [
   { label: 'At par', value: 0 },
@@ -25,12 +26,7 @@ interface Props {
   onOpenPq: (tender: Tender) => void;
 }
 
-/** NIT requirement summed per PCMR bucket (several NIT concrete items → one Concrete requirement). */
-export function requirementsFromNit(nit: NitDetails | null): Record<string, string> {
-  const req: Record<string, number> = {};
-  for (const q of nit?.minQuantities ?? []) if (q.mapsTo && q.normalizedQty) req[q.mapsTo] = (req[q.mapsTo] ?? 0) + q.normalizedQty;
-  return Object.fromEntries(Object.entries(req).map(([k, v]) => [k, String(Number(v.toFixed(2)))]));
-}
+export { requirementsFromNit };
 
 export function PqTab({ tender, company, analysis, onNavigate, onOpenPq }: Props) {
   const [ecv, setEcv] = useState('');

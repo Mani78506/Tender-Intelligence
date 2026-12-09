@@ -14,7 +14,8 @@ import { acquireBrowserSlot, launchChromium } from './browser.ts';
 import { proxyFor } from './proxy.ts';
 import { GoogleGenAI, Type } from '@google/genai';
 import type { Tender } from '../src/types/tender.ts';
-import type { NitDetails, NitQuantity } from '../src/types/nit.ts';
+import type { NitDetails, NitQuantity, NitSummary } from '../src/types/nit.ts';
+import { summarizeNit } from '../src/utils/nitSummary.ts';
 import { generateWithFallback, geminiApiKey } from './geminiConfig.ts';
 
 /** A reading whose AI step failed (Gemini busy) is retried on the next open after this long. */
@@ -36,7 +37,7 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 const cacheDir = () => path.join(dataDir(), 'nit');
 const cacheFile = (id: string) => path.join(cacheDir(), `${id.replace(/[^a-z0-9-]/gi, '_')}.json`);
 
-interface CacheEntry {
+export interface CacheEntry {
   closingDate: string;
   details: NitDetails;
 }
@@ -151,33 +152,145 @@ export async function getNitDetails(tender: Tender, refresh = false): Promise<Ni
   return cachedRead(tender, refresh, () => readNit(tender));
 }
 
+/** Readings cached before a unit-conversion fix get the current conversion (e.g. steel in kg → MT). */
+function withCurrentUnits(d: NitDetails): NitDetails {
+  return { ...d, minQuantities: d.minQuantities.map((q) => ({ ...q, normalizedQty: normalizeQty(q.quantity, q.unit, q.mapsTo) })) };
+}
+
+/** The cached reading when it is still valid for this tender (same closing date, not an expired error / AI retry). */
+export async function freshCachedNit(tender: Pick<Tender, 'id' | 'closingDate'>): Promise<NitDetails | null> {
+  try {
+    const cached = JSON.parse(await fs.readFile(cacheFile(tender.id), 'utf8')) as CacheEntry;
+    const age = Date.now() - Date.parse(cached.details.fetchedAt);
+    const fresh = cached.details.status === 'ready' ? !(cached.details.aiPending && age > AI_RETRY_MS) : age < ERROR_CACHE_MS;
+    return cached.closingDate === tender.closingDate && fresh ? withCurrentUnits(cached.details) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** True while a reading for this tender is running (on-demand or background). */
+export const nitReading = (id: string) => inFlight.has(id);
+
 /** Cached per tender (re-read when the closing date changes, after errors, or when Gemini was busy). */
 async function cachedRead(tender: Tender, refresh: boolean, reader: () => Promise<NitDetails>): Promise<NitDetails> {
   if (!refresh) {
-    try {
-      const cached = JSON.parse(await fs.readFile(cacheFile(tender.id), 'utf8')) as CacheEntry;
-      const age = Date.now() - Date.parse(cached.details.fetchedAt);
-      const fresh = cached.details.status === 'ready' ? !(cached.details.aiPending && age > AI_RETRY_MS) : age < ERROR_CACHE_MS;
-      if (cached.closingDate === tender.closingDate && fresh) return cached.details;
-    } catch {
-      /* not cached */
-    }
+    const cached = await freshCachedNit(tender);
+    if (cached) return cached;
   }
   const existing = inFlight.get(tender.id);
   if (existing) return existing;
   const job = serial(reader)
     .then(async (details) => {
-      try {
-        await fs.mkdir(cacheDir(), { recursive: true });
-        await fs.writeFile(cacheFile(tender.id), JSON.stringify({ closingDate: tender.closingDate, details } satisfies CacheEntry));
-      } catch (err) {
-        console.error('[nit] cache write failed:', err instanceof Error ? err.message : err);
-      }
+      await writeEntry({ closingDate: tender.closingDate, details });
       return details;
     })
     .finally(() => inFlight.delete(tender.id));
   inFlight.set(tender.id, job);
   return job;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Summary index (list badges) · mirror to the live site                                        */
+/* ------------------------------------------------------------------------------------------ */
+
+/** tenderId → { closingDate, summary } for every cached reading; loaded from disk once. */
+let index: Map<string, { closingDate: string; summary: NitSummary }> | null = null;
+let indexLoading: Promise<Map<string, { closingDate: string; summary: NitSummary }>> | null = null;
+
+async function loadIndex() {
+  if (index) return index;
+  indexLoading ??= (async () => {
+    const map = new Map<string, { closingDate: string; summary: NitSummary }>();
+    const prune = Date.now() - 14 * 86_400_000;
+    let names: string[] = [];
+    try {
+      names = (await fs.readdir(cacheDir())).filter((n) => n.endsWith('.json'));
+    } catch {
+      /* no cache yet */
+    }
+    for (const n of names) {
+      try {
+        const e = JSON.parse(await fs.readFile(path.join(cacheDir(), n), 'utf8')) as CacheEntry;
+        // Tenders closed more than two weeks ago: drop the file
+        if (Date.parse(e.closingDate) < prune) {
+          await fs.unlink(path.join(cacheDir(), n)).catch(() => {});
+          continue;
+        }
+        if (e.details?.tenderId) map.set(e.details.tenderId, { closingDate: e.closingDate, summary: summarizeNit(withCurrentUnits(e.details)) });
+      } catch {
+        /* unreadable entry */
+      }
+    }
+    index = map;
+    return map;
+  })();
+  return indexLoading;
+}
+
+async function writeEntry(entry: CacheEntry) {
+  try {
+    await fs.mkdir(cacheDir(), { recursive: true });
+    await fs.writeFile(cacheFile(entry.details.tenderId), JSON.stringify(entry));
+    (await loadIndex()).set(entry.details.tenderId, { closingDate: entry.closingDate, summary: summarizeNit(entry.details) });
+  } catch (err) {
+    console.error('[nit] cache write failed:', err instanceof Error ? err.message : err);
+  }
+}
+
+/** Summaries of the readings that belong to these tenders (same closing date → still valid). */
+export async function nitSummariesFor(tenders: Array<Pick<Tender, 'id' | 'closingDate'>>): Promise<NitSummary[]> {
+  const map = await loadIndex();
+  const out: NitSummary[] = [];
+  for (const t of tenders) {
+    const e = map.get(t.id);
+    if (e && e.closingDate === t.closingDate && e.summary.status === 'ready') out.push(e.summary);
+  }
+  return out;
+}
+
+/** Office PC → live site: every successful reading of a still-open tender (full details, for the drawer too). */
+export async function nitEntriesForMirror(since = 0): Promise<CacheEntry[]> {
+  const map = await loadIndex();
+  const now = Date.now();
+  const out: CacheEntry[] = [];
+  for (const [id, e] of map) {
+    if (e.summary.status !== 'ready' || Date.parse(e.closingDate) < now || Date.parse(e.summary.fetchedAt) < since) continue;
+    try {
+      out.push(JSON.parse(await fs.readFile(cacheFile(id), 'utf8')) as CacheEntry);
+    } catch {
+      /* removed meanwhile */
+    }
+  }
+  return out;
+}
+
+const NIT_ID = /^[\w.-]{1,120}$/;
+
+/** Live site: store readings sent by the office PC (a newer local reading is kept). */
+export async function ingestNitEntries(input: unknown[]): Promise<{ stored: number; skipped: number }> {
+  const map = await loadIndex();
+  let stored = 0;
+  let skipped = 0;
+  for (const raw of input.slice(0, 5000)) {
+    const e = raw as Partial<CacheEntry> | null;
+    const d = e?.details as NitDetails | undefined;
+    const valid =
+      !!d && typeof e?.closingDate === 'string' && Number.isFinite(Date.parse(e.closingDate)) && typeof d.tenderId === 'string' && NIT_ID.test(d.tenderId) &&
+      d.status === 'ready' && typeof d.fetchedAt === 'string' && Array.isArray(d.documents) && Array.isArray(d.minQuantities) && Array.isArray(d.notes) && Array.isArray(d.equipment);
+    if (!valid) {
+      skipped++;
+      continue;
+    }
+    const mine = map.get(d.tenderId);
+    if (mine && mine.closingDate === e.closingDate && Date.parse(mine.summary.fetchedAt) >= Date.parse(d.fetchedAt) && !mine.summary.aiPending) {
+      skipped++;
+      continue;
+    }
+    await writeEntry({ closingDate: e.closingDate!, details: d });
+    stored++;
+  }
+  return { stored, skipped };
 }
 
 /* ----------------------------------------------------------------------------------------- */
@@ -249,6 +362,8 @@ async function readNit(tender: Tender): Promise<NitDetails> {
     );
     await page.waitForLoadState('domcontentloaded', { timeout: 30_000 });
     await page.waitForTimeout(800);
+    // downloadFun() calls the portal's temp() (encrypts the form), defined by a script loaded last on the page
+    await page.waitForFunction(() => typeof (window as unknown as { temp?: unknown }).temp === 'function', null, { timeout: 15_000 }).catch(() => {});
 
     marks.portal = Date.now();
     const links = await page.evaluate(() =>
@@ -281,6 +396,8 @@ async function readNit(tender: Tender): Promise<NitDetails> {
         out.notes.push(`Could not download ${c.name}: ${err instanceof Error ? err.message.split('\n')[0].slice(0, 100) : 'error'}`);
       }
     }
+    // Documents exist but none came down: keep the detail-page fields, read again later
+    if (candidates.length && !docs.length) out.aiPending = true;
   } catch (err) {
     out.status = docs.length || detailHtml ? 'ready' : 'error';
     out.message = `Portal could not be read: ${err instanceof Error ? err.message.split('\n')[0].slice(0, 160) : 'unknown error'}`;

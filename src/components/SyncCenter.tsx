@@ -318,7 +318,7 @@ export function SyncCenter({ onImported, onOpenIreps }: { onImported: () => void
                 </span>
                 <div>
                   <h2 className="text-[13px] font-semibold text-slate-900">Automatic — no CAPTCHA</h2>
-                  <p className="text-[11.5px] leading-snug text-slate-500">TS and AP every 15 minutes, GeM every 30 minutes. Nothing to do here.</p>
+                  <p className="text-[11.5px] leading-snug text-slate-500">TS and AP every 15 minutes, GeM every 30 minutes; NITs of new TS/AP works tenders are read in the background. Nothing to do here.</p>
                 </div>
               </div>
               <ul className="mt-3 space-y-1.5 border-t border-slate-100 pt-3">
@@ -336,6 +336,7 @@ export function SyncCenter({ onImported, onOpenIreps }: { onImported: () => void
                     </span>
                   </li>
                 ))}
+                <NitReading />
               </ul>
             </section>
           </div>
@@ -619,5 +620,71 @@ function GemNow({ onDone }: { onDone: () => void }) {
       {busy ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
       {busy ? 'Collecting…' : 'Collect now'}
     </button>
+  );
+}
+
+/* ------------------------------------------------------------------ NIT reading */
+
+interface PrefetchStatus {
+  enabled: boolean;
+  running: boolean;
+  current: string | null;
+  lastRunAt: string | null;
+  readToday: number;
+  dailyLimit: number;
+  eligible: number;
+  ready: number;
+  leftToRelay: string[];
+}
+
+/** Background NIT reading of TS / AP tenders: progress + "Read now". */
+function NitReading() {
+  const [st, setSt] = useState<PrefetchStatus | null>(null);
+  const load = useCallback(async () => {
+    const j = (await fetch('/api/nit/summaries', { cache: 'no-store' }).then((r) => r.json()).catch(() => null)) as { prefetch?: PrefetchStatus } | null;
+    if (j?.prefetch) setSt(j.prefetch);
+  }, []);
+  useEffect(() => {
+    void load();
+    const t = window.setInterval(() => void load(), st?.running ? 5000 : 30_000);
+    return () => window.clearInterval(t);
+  }, [load, st?.running]);
+  if (!st) return null;
+  const title = [
+    `${st.ready} of ${st.eligible} open TS/AP works tenders have their NIT read.`,
+    `${st.readToday} read today (limit ${st.dailyLimit}).`,
+    st.leftToRelay.length ? `${st.leftToRelay.join(', ')} NITs are read on the office PC and sent here.` : '',
+    st.lastRunAt ? `Last run ${whenLabel(st.lastRunAt)}.` : '',
+  ].filter(Boolean).join(' ');
+  return (
+    <li className="flex items-center justify-between gap-3 text-[12px]" title={title}>
+      <span className="flex items-center gap-2 text-slate-800">
+        <span className={`h-1.5 w-1.5 rounded-full ${st.enabled ? 'bg-emerald-500' : 'bg-slate-300'}`} />
+        NIT requirements (TS / AP)
+      </span>
+      <span className="flex items-center gap-2 text-[11.5px] text-slate-500">
+        <span>
+          {st.running && st.current ? (
+            <>Reading {st.current}…</>
+          ) : (
+            <>
+              <span className="font-mono tabular-nums">{st.ready.toLocaleString('en-IN')}</span> / {st.eligible.toLocaleString('en-IN')} read
+            </>
+          )}
+        </span>
+        <button
+          type="button"
+          disabled={st.running}
+          onClick={async () => {
+            await post('/api/nit/prefetch/run').catch(() => {});
+            void load();
+          }}
+          className="inline-flex items-center gap-1 font-medium text-indigo-600 hover:text-indigo-800 disabled:text-slate-400"
+        >
+          {st.running ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
+          {st.running ? 'Reading…' : 'Read now'}
+        </button>
+      </span>
+    </li>
   );
 }
